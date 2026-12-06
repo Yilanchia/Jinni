@@ -1,0 +1,5 @@
+# 任务级预算；失败、重试同样如实计账。
+max_steps = 300
+max_prompt_tokens = 100000
+max_completion_tokens = 20000
+max_http_requests = 300

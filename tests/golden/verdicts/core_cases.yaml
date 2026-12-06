@@ -1,0 +1,70 @@
+cases:
+  - id: V1_true_bola_non_shared
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"id": 1001, "receiver_phone": "13800138000"}}'
+    neg_status: 404
+    neg_body: '{"error": "order not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"id": 1001, "receiver_phone": "13800138000"}}'
+    expected_status: CONFIRMED
+    expected_reason_codes: [FOUR_POINT_PASS]
+
+  - id: V2_true_bola_shared_unknown
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "UNKNOWN"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"id": 1001, "receiver_phone": "13800138000"}}'
+    neg_status: 404
+    neg_body: '{"error": "order not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"id": 1001, "receiver_phone": "13800138000"}}'
+    expected_status: NEEDS_HUMAN_INPUT
+    expected_reason_codes: [SHARED_TENANT_UNKNOWN]
+
+  - id: V3_soft404_http200_code40401
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"code": 0, "data": {"id": 1001, "receiver_phone": "13800138000"}}'
+    neg_status: 200
+    neg_body: '{"code": 40401, "msg": "not found"}'
+    exp_status: 200
+    exp_body: '{"code": 40401, "msg": "order not found"}'
+    expected_status: RETRACTED
+    expected_reason_codes: [SOFT404_MATCH]
+
+  - id: V7_graphql_200_target_errors
+    vuln_class: BOLA
+    protocol: GRAPHQL
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/order/receiverPhone"]
+    pos_status: 200
+    pos_body: '{"data": {"order": {"receiverPhone": "13800138000"}}}'
+    neg_status: 200
+    neg_body: '{"data": {"order": null}}'
+    exp_status: 200
+    exp_body: '{"data": {"order": {"receiverPhone": null}}, "errors": [{"message": "denied", "path": ["order", "receiverPhone"], "extensions": {"code": "FORBIDDEN"}}]}'
+    expected_status: RETRACTED
+    expected_reason_codes: [GRAPHQL_PARTIAL_ERROR]
+
+  - id: V9_unauth_confirmed
+    vuln_class: UNAUTH
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/secret_note"]
+    pos_status: 200
+    pos_body: '{"data": {"id": 1001, "secret_note": "private_memo"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"id": 1001, "secret_note": "private_memo"}}'
+    expected_status: CONFIRMED
+    expected_reason_codes: [FOUR_POINT_PASS]

@@ -1,0 +1,10 @@
+# 仅为格式模板，不代表授权。真实执行前必须由有权人填写并签署有效授权。
+# 内置 ASGI 靶场与离线 HAR 回放无需此文件。
+program_name = "请填写授权项目"
+authorized_by = "请填写授权人"
+authorized = false
+valid_from = 2026-01-01
+valid_until = 2026-12-31
+allowed_hosts = ["api.example.com"] # 必须与 scope.toml 一致
+max_rps = 3.0
+reference_id = "请填写授权单号"

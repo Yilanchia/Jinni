@@ -1,0 +1,13 @@
+# 不确定是否共享租户时必须保留 UNKNOWN，不能为得到确认结论而填写 NO。
+shared_tenancy = "UNKNOWN"
+
+[[principals]]
+principal = "user_a"
+credential_ref = "vault://user_a"
+role = "user"
+
+[[principals]]
+principal = "user_b"
+credential_ref = "vault://user_b"
+role = "user"
+# credential_ref 只记录引用，禁止在这里填写真实凭据。

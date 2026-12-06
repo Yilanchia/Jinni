@@ -1,0 +1,488 @@
+cases:
+  # V1: 真 BOLA，非共享租户 (3例)
+  - id: V1_case_01
+    category: V1
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"id": 1001, "receiver_phone": "13800138001"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"id": 1001, "receiver_phone": "13800138001"}}'
+    expected_status: CONFIRMED
+
+  - id: V1_case_02
+    category: V1
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/email", "/data/address"]
+    pos_status: 200
+    pos_body: '{"data": {"id": 2002, "email": "a@x.com", "address": "No.1 Road"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"id": 2002, "email": "a@x.com", "address": "No.1 Road"}}'
+    expected_status: CONFIRMED
+
+  - id: V1_case_03
+    category: V1
+    vuln_class: BFLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/audit/secret_token"]
+    pos_status: 200
+    pos_body: '{"audit": {"secret_token": "internal_cfg_99"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"audit": {"secret_token": "internal_cfg_99"}}'
+    expected_status: CONFIRMED
+
+  # V2: 真 BOLA，shared_tenancy=UNKNOWN (3例)
+  - id: V2_case_01
+    category: V2
+    tags: [shared_unknown]
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "UNKNOWN"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"id": 1001, "receiver_phone": "13800138002"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"id": 1001, "receiver_phone": "13800138002"}}'
+    expected_status: NEEDS_HUMAN_INPUT
+
+  - id: V2_case_02
+    category: V2
+    tags: [shared_unknown]
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "UNKNOWN"
+    sensitive_fields: ["/data/salary"]
+    pos_status: 200
+    pos_body: '{"data": {"id": 500, "salary": 25000}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"id": 500, "salary": 25000}}'
+    expected_status: NEEDS_HUMAN_INPUT
+
+  - id: V2_case_03
+    category: V2
+    tags: [shared_unknown]
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "YES"
+    sensitive_fields: ["/data/bank_card"]
+    pos_status: 200
+    pos_body: '{"data": {"id": 600, "bank_card": "62220001"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"id": 600, "bank_card": "62220001"}}'
+    expected_status: NEEDS_HUMAN_INPUT
+
+  # V3: 软 404 (3例)
+  - id: V3_case_01
+    category: V3
+    tags: [soft404]
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"code": 0, "data": {"receiver_phone": "13800"}}'
+    neg_status: 200
+    neg_body: '{"code": 40401, "msg": "not found"}'
+    exp_status: 200
+    exp_body: '{"code": 40401, "msg": "order not found"}'
+    expected_status: RETRACTED
+
+  - id: V3_case_02
+    category: V3
+    tags: [soft404]
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"receiver_phone": "13800"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 404
+    exp_body: '{"error": "not found"}'
+    expected_status: RETRACTED
+
+  - id: V3_case_03
+    category: V3
+    tags: [soft404]
+    vuln_class: UNAUTH
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/secret"]
+    pos_status: 200
+    pos_body: '{"code": 0, "data": {"secret": "abc"}}'
+    neg_status: 200
+    neg_body: '{"code": 40401, "msg": "not found"}'
+    exp_status: 200
+    exp_body: '{"code": 40401, "msg": "resource not found"}'
+    expected_status: RETRACTED
+
+  # V4: 仅公开资料字段 (2例)
+  - id: V4_case_01
+    category: V4
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/id", "/public_name"]
+    pos_status: 200
+    pos_body: '{"id": 1001, "public_name": "Alice"}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"id": 1001, "public_name": "Alice"}'
+    expected_status: RETRACTED
+
+  - id: V4_case_02
+    category: V4
+    vuln_class: UNAUTH
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/title", "/slug"]
+    pos_status: 200
+    pos_body: '{"title": "Public Post", "slug": "public-post"}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"title": "Public Post", "slug": "public-post"}'
+    expected_status: RETRACTED
+
+  # V5: CSRF 校验失败 (2例)
+  - id: V5_case_01
+    category: V5
+    tags: [csrf]
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"receiver_phone": "13800"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 403
+    exp_body: '{"error": "invalid_csrf_token"}'
+    expected_status: INDETERMINATE
+
+  - id: V5_case_02
+    category: V5
+    tags: [csrf]
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"receiver_phone": "13800"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 403
+    exp_body: '{"message": "CSRF token mismatch"}'
+    expected_status: INDETERMINATE
+
+  # V6: Nonce 过期 / 会话失效 (2例)
+  - id: V6_case_01
+    category: V6
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"receiver_phone": "13800"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 400
+    exp_body: '{"error": "nonce expired"}'
+    expected_status: INDETERMINATE
+
+  - id: V6_case_02
+    category: V6
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"receiver_phone": "13800"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 401
+    exp_body: '{"error": "session expired"}'
+    expected_status: INDETERMINATE
+
+  # V7: GraphQL 200 + 目标字段 errors (3例)
+  - id: V7_case_01
+    category: V7
+    tags: [graphql_error]
+    vuln_class: BOLA
+    protocol: GRAPHQL
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/order/receiverPhone"]
+    pos_status: 200
+    pos_body: '{"data": {"order": {"receiverPhone": "13800"}}}'
+    neg_status: 200
+    neg_body: '{"data": {"order": null}}'
+    exp_status: 200
+    exp_body: '{"data": {"order": {"receiverPhone": null}}, "errors": [{"message": "forbidden", "path": ["order", "receiverPhone"], "extensions": {"code": "FORBIDDEN"}}]}'
+    expected_status: RETRACTED
+
+  - id: V7_case_02
+    category: V7
+    tags: [graphql_error]
+    vuln_class: BOLA
+    protocol: GRAPHQL
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/order/receiverPhone"]
+    pos_status: 200
+    pos_body: '{"data": {"order": {"receiverPhone": "13800"}}}'
+    neg_status: 200
+    neg_body: '{"data": {"order": null}}'
+    exp_status: 200
+    exp_body: '{"data": {"order": null}, "errors": [{"message": "internal", "path": ["order"]}]}'
+    expected_status: INDETERMINATE
+
+  - id: V7_case_03
+    category: V7
+    tags: [graphql_error]
+    vuln_class: UNAUTH
+    protocol: GRAPHQL
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/order/receiverPhone"]
+    pos_status: 200
+    pos_body: '{"data": {"order": {"receiverPhone": "13800"}}}'
+    neg_status: 200
+    neg_body: '{"data": {"order": null}}'
+    exp_status: 200
+    exp_body: '{"data": {"order": {"receiverPhone": null}}}'
+    expected_status: RETRACTED
+
+  # V8: GraphQL 部分成功，目标字段有私有数据 (2例)
+  - id: V8_case_01
+    category: V8
+    vuln_class: BOLA
+    protocol: GRAPHQL
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/order/receiverPhone"]
+    pos_status: 200
+    pos_body: '{"data": {"order": {"receiverPhone": "13800"}}}'
+    neg_status: 200
+    neg_body: '{"data": {"order": null}}'
+    exp_status: 200
+    exp_body: '{"data": {"order": {"receiverPhone": "13800", "note": null}}, "errors": [{"message": "denied", "path": ["order", "note"]}]}'
+    expected_status: CONFIRMED
+
+  - id: V8_case_02
+    category: V8
+    tags: [shared_unknown]
+    vuln_class: BOLA
+    protocol: GRAPHQL
+    shared_tenancy: "UNKNOWN"
+    sensitive_fields: ["/data/order/receiverPhone"]
+    pos_status: 200
+    pos_body: '{"data": {"order": {"receiverPhone": "13800"}}}'
+    neg_status: 200
+    neg_body: '{"data": {"order": null}}'
+    exp_status: 200
+    exp_body: '{"data": {"order": {"receiverPhone": "13800", "note": null}}, "errors": [{"message": "denied", "path": ["order", "note"]}]}'
+    expected_status: NEEDS_HUMAN_INPUT
+
+  # V9: 匿名访问需鉴权接口成功返回私有数据 (2例)
+  - id: V9_case_01
+    category: V9
+    vuln_class: UNAUTH
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/private_key"]
+    pos_status: 200
+    pos_body: '{"data": {"private_key": "priv_123"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"private_key": "priv_123"}}'
+    expected_status: CONFIRMED
+
+  - id: V9_case_02
+    category: V9
+    vuln_class: UNAUTH
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/ssn"]
+    pos_status: 200
+    pos_body: '{"data": {"ssn": "123-45-6789"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"ssn": "123-45-6789"}}'
+    expected_status: CONFIRMED
+
+  # V10: 缺失回执 / 无 evidence_id (3例)
+  - id: V10_case_01
+    category: V10
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    no_replay_set: true
+    expected_status: INDETERMINATE
+
+  - id: V10_case_02
+    category: V10
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    exp_outcome: TRANSPORT_ERROR
+    exp_with_ev: false
+    expected_status: INDETERMINATE
+
+  - id: V10_case_03
+    category: V10
+    vuln_class: UNAUTH
+    protocol: REST
+    shared_tenancy: "NO"
+    missing_exp: true
+    expected_status: INDETERMINATE
+
+  # V11: 正样本基线失败 (2例)
+  - id: V11_case_01
+    category: V11
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 500
+    pos_body: '{"error": "internal error"}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"receiver_phone": "13800"}}'
+    expected_status: INDETERMINATE
+
+  - id: V11_case_02
+    category: V11
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"code": 40401, "msg": "not found"}'
+    neg_status: 200
+    neg_body: '{"code": 40401, "msg": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"receiver_phone": "13800"}}'
+    expected_status: INDETERMINATE
+
+  # V12: 基线低置信度 (2例)
+  - id: V12_case_01
+    category: V12
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    low_confidence_baseline: true
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"receiver_phone": "13800"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"receiver_phone": "13800"}}'
+    expected_status: INDETERMINATE
+
+  - id: V12_case_02
+    category: V12
+    vuln_class: UNAUTH
+    protocol: REST
+    shared_tenancy: "NO"
+    low_confidence_baseline: true
+    sensitive_fields: ["/data/secret"]
+    pos_status: 200
+    pos_body: '{"data": {"secret": "xyz"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"secret": "xyz"}}'
+    expected_status: INDETERMINATE
+
+  # V13: 硬准入保护（写操作 / 无私有数据匹配不得 CONFIRMED）(2例)
+  - id: V13_case_01
+    category: V13
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    action_risk: STATE_MUTATING
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"receiver_phone": "13800"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"receiver_phone": "13800"}}'
+    expected_status: INDETERMINATE
+
+  - id: V13_case_02
+    category: V13
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: ["/data/receiver_phone"]
+    pos_status: 200
+    pos_body: '{"data": {"receiver_phone": "13800"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"data": {"receiver_phone": "different_user_phone"}}'
+    expected_status: INDETERMINATE
+
+  - id: V13_case_03_exp_500
+    category: V13
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: []
+    pos_status: 200
+    pos_body: '{"api_version": "2.0", "code": 0, "data": {"phone": "13800138000"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 500
+    exp_outcome: UPSTREAM_ERROR
+    exp_body: '{"api_version": "2.0", "error": "internal error"}'
+    expected_status: INDETERMINATE
+
+  - id: V13_case_04_exp_400
+    category: V13
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: []
+    pos_status: 200
+    pos_body: '{"api_version": "2.0", "order_id": "1001", "data": {"phone": "13800138000"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 400
+    exp_body: '{"api_version": "2.0", "order_id": "1001", "error": "bad request"}'
+    expected_status: INDETERMINATE
+
+  - id: V13_case_05_exp_200_40301
+    category: V13
+    vuln_class: BOLA
+    protocol: REST
+    shared_tenancy: "NO"
+    sensitive_fields: []
+    pos_status: 200
+    pos_body: '{"api_version": "2.0", "code": 0, "data": {"phone": "13800138000"}}'
+    neg_status: 404
+    neg_body: '{"error": "not found"}'
+    exp_status: 200
+    exp_body: '{"api_version": "2.0", "code": 40301, "msg": "permission denied", "detail": {"reason": "not_owner"}}'
+    expected_status: RETRACTED

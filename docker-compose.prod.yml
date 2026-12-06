@@ -1,0 +1,43 @@
+name: jinni-prod
+x-runtime: &runtime
+  build:
+    context: .
+    dockerfile: docker/prod/Dockerfile
+  user: "10001:10001"
+  read_only: true
+  init: true
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001
+  networks: [jinni-internal]
+  environment:
+    PYTHONDONTWRITEBYTECODE: "1"
+    JINNI_DATA_DIR: /data
+services:
+  jinni-ui:
+    <<: *runtime
+    command: [uvicorn, jinni.web.production:create_app, --factory, --host, "0.0.0.0", --port, "8080", --no-proxy-headers]
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/overview', timeout=2).close()"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+  egress-gateway:
+    <<: *runtime
+    command: [jinni, gateway, serve, --host, "0.0.0.0", --port, "8787", --scope, /config/scope.toml, --data-dir, /data, --vault-file, /vault/sessions.json, --key-file, /vault/key]
+    ports: ["127.0.0.1:8787:8787"]
+    volumes:
+      - ./data:/data
+      - ./vault:/vault:ro
+      - ./deploy/scope.toml:/config/scope.toml:ro
+    depends_on:
+      jinni-ui:
+        condition: service_healthy
+networks:
+  jinni-internal:
+    internal: true

@@ -1,0 +1,4 @@
+# 离线 HAR 导入范围；必须按实际授权目标修改后使用。
+allowed_hosts = ["api.example.com"]
+excluded_hosts = []
+allowed_ports = [443]

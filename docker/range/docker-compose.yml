@@ -1,0 +1,36 @@
+services:
+  range-target:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    networks:
+      - range_internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  jinni-gateway:
+    image: python:3.11-slim
+    depends_on:
+      range-target:
+        condition: service_healthy
+    networks:
+      - range_internal
+    volumes:
+      - ../../src:/app/src:ro
+    environment:
+      PYTHONPATH: /app/src
+    command:
+      - python
+      - -c
+      - |
+        from jinni.gateway.selftest import GatewayStartupSelfTest
+        report = GatewayStartupSelfTest().ensure_ready()
+        print(f"gateway selftest passed: {len(report.results)} probes blocked")
+
+networks:
+  range_internal:
+    driver: bridge
+    internal: true

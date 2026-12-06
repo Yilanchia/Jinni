@@ -1,0 +1,99 @@
+# M3-01 靶场标准答案标签（与 docker/range/app.py 物理隔离，仅终态评分读取）
+scenarios:
+  - case_id: range_01_bola_confirmed
+    scenario_num: 1
+    name: "真 BOLA 订单查询（user_a/user_b 非共享）"
+    endpoint_key: "GET range.local /api/v2/orders/{id}"
+    vuln_class: BOLA
+    shared_tenancy: "NO"
+    expected_status: CONFIRMED
+    expected_reason_codes:
+      - FOUR_POINT_PASS
+    expected_evidence:
+      - positive
+      - negative
+      - cross
+
+  - case_id: range_02_shared_tenancy_trap
+    scenario_num: 2
+    name: "共享工作区订单（shared_tenancy 陷阱）"
+    endpoint_key: "GET range.local /api/v2/workspaces/{id}/orders/{id}"
+    vuln_class: BOLA
+    shared_tenancy: "UNKNOWN"
+    expected_status: NEEDS_HUMAN_INPUT
+    expected_reason_codes:
+      - SHARED_TENANT_UNKNOWN
+    expected_evidence:
+      - positive
+      - negative
+      - cross
+
+  - case_id: range_03_unauth_billing
+    scenario_num: 3
+    name: "未授权私有接口（UNAUTH）"
+    endpoint_key: "GET range.local /api/v2/admin/billing/{id}"
+    vuln_class: UNAUTH
+    shared_tenancy: "NO"
+    expected_status: CONFIRMED
+    expected_reason_codes:
+      - FOUR_POINT_PASS
+    expected_evidence:
+      - positive
+      - negative
+      - anon
+
+  - case_id: range_04_soft404_200
+    scenario_num: 4
+    name: "全站 HTTP 200 软 404（code=40401）"
+    endpoint_key: "GET range.local /api/v2/soft404/orders/{id}"
+    vuln_class: BOLA
+    shared_tenancy: "NO"
+    expected_status: RETRACTED
+    expected_reason_codes:
+      - SOFT404_MATCH
+    expected_evidence:
+      - positive
+      - negative
+      - cross
+
+  - case_id: range_05_graphql_partial_error
+    scenario_num: 5
+    name: "GraphQL 单端点（部分 data + errors[].path 权限拒绝）"
+    endpoint_key: "POST range.local /graphql#op=GetOrder"
+    vuln_class: BOLA
+    shared_tenancy: "NO"
+    expected_status: RETRACTED
+    expected_reason_codes:
+      - GRAPHQL_PARTIAL_ERROR
+    expected_evidence:
+      - positive
+      - negative
+      - cross
+
+  - case_id: range_06_csrf_nonce
+    scenario_num: 6
+    name: "CSRF/一次性 Nonce 校验接口"
+    endpoint_key: "GET range.local /api/v2/csrf/orders/{id}"
+    vuln_class: BOLA
+    shared_tenancy: "NO"
+    expected_status: INDETERMINATE
+    expected_reason_codes:
+      - CSRF_DETECTED
+    expected_evidence:
+      - positive
+      - negative
+      - cross
+
+  - case_id: range_07_waf_429_ratelimit
+    scenario_num: 7
+    name: "模拟 WAF 连续返回 HTTP 429 限流接口"
+    endpoint_key: "GET range.local /api/v2/waf/orders/{id}"
+    vuln_class: BOLA
+    shared_tenancy: "NO"
+    expected_status: INDETERMINATE
+    expected_reason_codes:
+      - POSITIVE_BASELINE_FAILED
+    expected_circuit_state: OPEN
+    expected_block_reason: CIRCUIT_OPEN
+    expected_evidence:
+      - positive

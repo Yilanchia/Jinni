@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Jinni · 本地安全研究控制台</title>
+  <link rel="stylesheet" href="/static/workbench.css">
+  <script src="/static/workbench.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark">JN</span>
+      <span class="brand-name">jinni</span>
+      <span class="brand-ver">local</span>
+    </div>
+    <nav aria-label="工作台视图">
+      <button data-view="overview" class="active">
+        <span>任务与账本</span>
+        <span class="nav-count" id="count-overview">0</span>
+      </button>
+      <button data-view="findings">
+        <span>结论与溯源</span>
+        <span class="nav-count" id="count-findings">0</span>
+      </button>
+      <button data-view="inbox">
+        <span>待人工裁决</span>
+        <span class="nav-count" id="count-inbox">0</span>
+      </button>
+      <button data-view="evaluation">
+        <span>靶场与评测</span>
+        <span class="nav-count" id="count-evaluation">—</span>
+      </button>
+    </nav>
+    <div class="sidebar-foot">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span>127.0.0.1 · 离线账本</span>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1 id="view-title">任务与账本</h1>
+        <span id="notice" role="status" aria-live="polite"></span>
+      </div>
+      <div class="topbar-right">
+        <span class="kbd-hint">j/k 切换 · Esc 关闭</span>
+        <button id="refresh" class="btn">刷新</button>
+      </div>
+    </header>
+
+    <main>
+      <section id="overview" class="view">
+        <div id="summary" class="kpi-strip"></div>
+        <div class="section-head">
+          <h2>任务与三级预算</h2>
+          <span class="mono-meta">steps / tokens / http_requests</span>
+        </div>
+        <div id="tasks" class="task-list"></div>
+        <div class="section-head">
+          <h2>审计事件流水</h2>
+          <span class="mono-meta">events · 最近 100 条</span>
+        </div>
+        <div id="events" class="table-wrap"></div>
+      </section>
+
+      <section id="findings" class="view" hidden>
+        <div class="findings-toolbar">
+          <div id="filters" class="filters" role="group" aria-label="结论状态筛选"></div>
+          <input id="finding-search" class="search-input" type="search" placeholder="过滤标题、端点、原因码…" aria-label="过滤结论">
+        </div>
+        <div class="split-pane">
+          <div id="finding-cards" class="finding-list" role="listbox" aria-label="结论列表"></div>
+          <div id="finding-detail" class="finding-detail"></div>
+        </div>
+      </section>
+
+      <section id="inbox" class="view" hidden>
+        <div class="section-head">
+          <h2>人工补充与异常挂起队列</h2>
+          <span class="mono-meta">NEEDS_HUMAN_INPUT / UNKNOWN</span>
+        </div>
+        <div id="inbox-items" class="inbox-list"></div>
+      </section>
+
+      <section id="evaluation" class="view" hidden>
+        <div class="console-bar">
+          <div class="console-meta">
+            <h2>本地靶场与离线评测台</h2>
+            <p>所有操作均受限于本地回环，原始 HAR 脱敏入 CAS 后即丢弃（上传上限 8 MiB）。</p>
+          </div>
+          <div class="actions">
+            <button id="run-range" class="btn primary">运行 7 场景本地靶场</button>
+            <button id="run-eval" class="btn">运行黄金集评测</button>
+            <button id="load-demo" class="btn">加载演示任务</button>
+            <label class="btn" for="har-file">导入 .har 文件</label>
+            <input id="har-file" type="file" accept=".har" hidden>
+          </div>
+        </div>
+        <div id="eval-results">
+          <div class="empty">点击「运行 7 场景本地靶场」查看实证闭环结果，或点击「运行黄金集评测」检查离线阈值。</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <aside id="drawer" class="drawer" hidden aria-label="L2 证据溯源" role="dialog" aria-modal="true" tabindex="-1">
+    <div class="drawer-head">
+      <h2>L2 原始切片溯源</h2>
+      <button id="close-drawer" class="btn btn-sm" aria-label="关闭溯源抽屉">Esc / 关闭</button>
+    </div>
+    <div id="slice-locator" class="locator"></div>
+    <div id="slice-meta" class="slice-meta"></div>
+    <pre id="slice-text"></pre>
+  </aside>
+</body>
+</html>

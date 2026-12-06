@@ -1,0 +1,41 @@
+# 复制到项目根目录 jinni.toml。所有相对路径均相对于本配置文件目录。
+# 如直接 --config examples/jinni.example.toml，数据会写入 examples/data。
+data_dir = "data"
+# 可选：通用运行时的进程外安全网关。doctor 检查其 /health。
+# range run 使用专用进程内网关，不依赖此服务。
+# gateway_url = "http://127.0.0.1:8787"
+
+# asgi：内置靶场，无需开端口或 Docker；下面的 URL 仅作虚拟回环 origin。
+# loopback：访问已启动的同协议本地靶场，例如 http://127.0.0.1:8000。
+# 仅允许数字回环 IP；拒绝域名、公网、私网、userinfo、query、fragment。
+range_backend = "asgi"
+range_url = "https://127.0.0.1:9443"
+
+[llm]
+# fake 为默认、无网络的脚本化提案；终态仍由独立 Verifier 裁决。
+# openai_compatible 通过现有轻量 httpx Provider 调用兼容 API。
+mode = "fake"
+
+# 示例一：本地 Ollama。无需密钥时，回环端点可用固定的非秘密占位认证。
+[llm.extractor]
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:7b"
+api_key_env = "JINNI_EXTRACTOR_API_KEY"
+
+[llm.worker]
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:14b"
+api_key_env = "JINNI_LLM_API_KEY"
+
+# 示例二：将对应槽位的上述三行替换为你的兼容 API 服务配置：
+# base_url = "https://your-provider.example/v1"
+# model = "your-model-name"
+# api_key_env = "JINNI_LLM_API_KEY"
+# 密钥仅放在同名环境变量中；不支持在 TOML 内填写 api_key。
+# 自定义 api_key_env 可分别指定两个服务；也可让两个槽位引用同一个环境变量。
+
+[budget]
+max_steps = 300
+max_prompt_tokens = 100000
+max_completion_tokens = 20000
+max_http_requests = 300
