@@ -81,6 +81,70 @@ from jinni.packs.webapi.workers.base import (
 from jinni.packs.webapi.workers.triage import SurfaceTriageWorker
 from jinni.report.render import assert_no_credentials
 
+RESUMABLE_INDETERMINATE_REASONS: frozenset[str] = frozenset(
+    {
+        ReasonCode.SESSION_EXPIRED.value,
+        ReasonCode.CSRF_DETECTED.value,
+    }
+)
+
+
+def list_resumable_hypotheses(
+    db_path: Path | str,
+    task_id: str | None = None,
+    *,
+    hypothesis_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """查询因 SESSION_EXPIRED / CSRF_DETECTED 挂起为 INDETERMINATE 的可续跑假设。"""
+    sql = (
+        "SELECT node_id, task_id, vuln_class, target_endpoint_node, title"
+        " FROM ptg_nodes WHERE type='Hypothesis' AND status='INDETERMINATE'"
+    )
+    params: list[Any] = []
+    if task_id is not None:
+        sql += " AND task_id=?"
+        params.append(task_id)
+    if hypothesis_id is not None:
+        sql += " AND node_id=?"
+        params.append(hypothesis_id)
+    sql += " ORDER BY created_at ASC, node_id ASC"
+
+    items: list[dict[str, Any]] = []
+    for row in read_all(db_path, sql, tuple(params)):
+        hid = str(row["node_id"])
+        latest = read_one(
+            db_path,
+            "SELECT to_status, reason_code FROM hypothesis_transitions"
+            " WHERE hypothesis_id=? ORDER BY tr_id DESC LIMIT 1",
+            (hid,),
+        )
+        if latest is None:
+            continue
+        if (
+            str(latest["to_status"]) != HypothesisStatus.INDETERMINATE.value
+            or str(latest["reason_code"]) not in RESUMABLE_INDETERMINATE_REASONS
+        ):
+            continue
+        cnt_row = read_one(
+            db_path,
+            "SELECT COUNT(*) FROM hypothesis_transitions"
+            " WHERE hypothesis_id=? AND to_status='INVESTIGATING'",
+            (hid,),
+        )
+        resume_epoch = max(1, int(cnt_row[0]) if cnt_row is not None else 1)
+        items.append(
+            {
+                "task_id": str(row["task_id"]),
+                "hypothesis_id": hid,
+                "vuln_class": str(row["vuln_class"]),
+                "target_endpoint_node": str(row["target_endpoint_node"]),
+                "title": str(row["title"]),
+                "reason_code": str(latest["reason_code"]),
+                "resume_epoch": resume_epoch,
+            }
+        )
+    return items
+
 
 def _build_rest_body_b64(
     id_param: ParamLoc,
@@ -332,6 +396,7 @@ class Supervisor:
         body_b64: str | None = None,
         action_risk: ActionRisk = ActionRisk.READ_ONLY,
         approval: ApprovalRef | None = None,
+        resume_epoch: int = 0,
     ) -> tuple[str | None, ExecuteReceipt | None, str, bool]:
         """双键约定执行单个重放槽位：账本按步唯一 intent 键，网关按逻辑操作键去重。"""
         if action_risk is ActionRisk.STATE_MUTATING and approval is None:
@@ -373,7 +438,10 @@ class Supervisor:
             body_b64=probe_req.body_b64,
         )
         ledger_key = f"{hypothesis_id}:{slot_name}:seq{seq}"
-        gateway_op_key = f"{hypothesis_id}:{slot_name}:{digest[:16]}"
+        if resume_epoch > 0:
+            gateway_op_key = f"{hypothesis_id}:r{resume_epoch}:{slot_name}:{digest[:16]}"
+        else:
+            gateway_op_key = f"{hypothesis_id}:{slot_name}:{digest[:16]}"
         req = probe_req.model_copy(update={"idempotency_key": gateway_op_key})
 
         intent = StepIntent(
@@ -773,6 +841,7 @@ class Supervisor:
         approval: ApprovalRef | None,
         write_approved: bool,
         write_payload: Mapping[str, Any] | None = None,
+        resume_epoch: int = 0,
     ) -> tuple[FindingStatus, str, int]:
         """在假设已进入 INVESTIGATING 后执行 Contract 构建、三槽位重放与独立 Verifier 裁决。"""
         hid = hypothesis_id
@@ -903,6 +972,7 @@ class Supervisor:
                 body_b64=pos_body_b64,
                 action_risk=action_risk,
                 approval=approval,
+                resume_epoch=resume_epoch,
             )
             if pos_rcp is not None and pos_rcp.attempt > 0:
                 hyp_http_sent += pos_rcp.attempt
@@ -924,6 +994,7 @@ class Supervisor:
                     body_b64=neg_body_b64,
                     action_risk=action_risk,
                     approval=approval,
+                    resume_epoch=resume_epoch,
                 )
                 if neg_rcp is not None and neg_rcp.attempt > 0:
                     hyp_http_sent += neg_rcp.attempt
@@ -955,6 +1026,7 @@ class Supervisor:
                     body_b64=pos_body_b64,
                     action_risk=action_risk,
                     approval=approval,
+                    resume_epoch=resume_epoch,
                 )
                 if exp_rcp is not None and exp_rcp.attempt > 0:
                     hyp_http_sent += exp_rcp.attempt
@@ -1191,3 +1263,118 @@ class Supervisor:
             },
         )
         return status, fid
+
+    def resume_indeterminate_hypotheses(
+        self,
+        task_id: str,
+        *,
+        egress: EgressPort,
+        principals: PrincipalsConfig | None = None,
+        baseline: HostBaseline | None = None,
+        verifier_config: VerifierConfig | None = None,
+        scheme: str = "https",
+        hypothesis_id: str | None = None,
+    ) -> dict[str, Any]:
+        """凭据刷新后仅复测 SESSION_EXPIRED / CSRF_DETECTED 的 INDETERMINATE 假设。"""
+        unknown_intent = read_one(
+            self.db_path,
+            "SELECT intent_id FROM step_intents WHERE task_id=? AND status='UNKNOWN' LIMIT 1",
+            (task_id,),
+        )
+        if unknown_intent is not None:
+            raise IllegalTransition(
+                f"task {task_id} has UNKNOWN write intent {unknown_intent[0]}, "
+                "manual recovery required"
+            )
+
+        items = list_resumable_hypotheses(self.db_path, task_id, hypothesis_id=hypothesis_id)
+        if hypothesis_id is not None and not items:
+            raise ValueError(
+                f"hypothesis {hypothesis_id!r} is not resumable in task {task_id!r}"
+            )
+        if not items:
+            return {
+                "task_id": task_id,
+                "resumed_hypotheses": [],
+                "verdicts": {},
+                "finding_ids": [],
+                "llm_calls": 0,
+                "http_requests_sent": 0,
+            }
+
+        start_calls = self._router_call_count()
+        total_http = 0
+        resumed_ids: list[str] = []
+        verdicts: dict[str, str] = {}
+        finding_ids: list[str] = []
+
+        for item in items:
+            hid = str(item["hypothesis_id"])
+            cand = self._load_candidate_by_node_id(task_id, str(item["target_endpoint_node"]))
+            if cand is None or cand.action_risk is ActionRisk.STATE_MUTATING:
+                continue
+            vuln_class = VulnClass(str(item["vuln_class"]))
+            title = str(item["title"])
+            epoch = int(item["resume_epoch"])
+            hyp_start_calls = self._router_call_count()
+            hyp_start_pt, hyp_start_ct = self._router_tokens()
+
+            self.ptg.transition(
+                hid,
+                HypothesisStatus.INVESTIGATING,
+                ReasonCode.FOUR_POINT_PASS,
+                refresh_credentials=True,
+            )
+            self._record_triage_event(
+                task_id=task_id,
+                kind="CREDENTIAL_RESUME_STARTED",
+                delta_id=hid,
+                payload={
+                    "hypothesis_id": hid,
+                    "previous_reason": item["reason_code"],
+                    "resume_epoch": epoch,
+                },
+            )
+            status, fid, hyp_http = self._verify_investigating_hypothesis(
+                task_id=task_id,
+                hypothesis_id=hid,
+                title=title,
+                vuln_class=vuln_class,
+                cand=cand,
+                egress=egress,
+                principals=principals,
+                baseline=baseline,
+                verifier_config=verifier_config,
+                scheme=scheme,
+                hyp_start_calls=hyp_start_calls,
+                hyp_start_pt=hyp_start_pt,
+                hyp_start_ct=hyp_start_ct,
+                action_risk=ActionRisk.READ_ONLY,
+                approval=None,
+                write_approved=False,
+                resume_epoch=epoch,
+            )
+            self._record_triage_event(
+                task_id=task_id,
+                kind="CREDENTIAL_RESUME_COMPLETED",
+                delta_id=hid,
+                payload={
+                    "hypothesis_id": hid,
+                    "status": status.value,
+                    "finding_id": fid,
+                    "resume_epoch": epoch,
+                },
+            )
+            resumed_ids.append(hid)
+            verdicts[hid] = status.value
+            finding_ids.append(fid)
+            total_http += hyp_http
+
+        return {
+            "task_id": task_id,
+            "resumed_hypotheses": resumed_ids,
+            "verdicts": verdicts,
+            "finding_ids": finding_ids,
+            "llm_calls": self._router_call_count() - start_calls,
+            "http_requests_sent": total_http,
+        }

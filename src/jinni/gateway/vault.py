@@ -311,8 +311,24 @@ class SessionVault:
         else:
             self._key = os.urandom(_KEY_LEN)
         self._records: dict[str, _VaultRecord] = {}
+        self._vault_stat: tuple[int, int] | None = None
         if self._vault_path is not None and self._vault_path.is_file():
+            st = self._vault_path.stat()
             self._load_unlocked()
+            self._vault_stat = (st.st_mtime_ns, st.st_size)
+
+    def reload_if_changed(self) -> bool:
+        """以只读方式检测密文文件 mtime/size 变化并在校验通过后热重载。"""
+        with self._lock:
+            if self._vault_path is None or not self._vault_path.is_file():
+                return False
+            st = self._vault_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            if sig == self._vault_stat:
+                return False
+            self._load_unlocked()
+            self._vault_stat = sig
+            return True
 
     def __repr__(self) -> str:
         with self._lock:
@@ -337,6 +353,8 @@ class SessionVault:
             raise ValueError("headers must be non-empty")
 
         with self._lock:
+            if self._vault_path is not None and self._vault_path.is_file():
+                self.reload_if_changed()
             self._records[p] = _VaultRecord(
                 principal=p,
                 allowed_origins=norm_origins,
@@ -347,6 +365,8 @@ class SessionVault:
 
     def remove_principal(self, principal: str) -> bool:
         with self._lock:
+            if self._vault_path is not None and self._vault_path.is_file():
+                self.reload_if_changed()
             removed = self._records.pop(principal.strip().lower(), None) is not None
             if removed and self._vault_path is not None:
                 self._save_unlocked()
@@ -354,10 +374,12 @@ class SessionVault:
 
     def has_principal(self, principal: str) -> bool:
         with self._lock:
+            self.reload_if_changed()
             return principal.strip().lower() in self._records
 
     def list_principals(self) -> tuple[str, ...]:
         with self._lock:
+            self.reload_if_changed()
             return tuple(sorted(self._records.keys()))
 
     def resolve_headers(
@@ -384,6 +406,7 @@ class SessionVault:
             )
         norm_origin = normalize_origin(origin)
         with self._lock:
+            self.reload_if_changed()
             rec = self._records.get(p)
             if rec is None:
                 return VaultInjectionResult(
@@ -409,6 +432,7 @@ class SessionVault:
     def secret_values(self) -> tuple[str, ...]:
         """返回用于脱敏兜底的已知凭据值集合（仅限网关内部脱敏管线调用）。"""
         with self._lock:
+            self.reload_if_changed()
             tokens: set[str] = set()
             for rec in self._records.values():
                 tokens.update(_extract_secret_tokens(rec.headers))
@@ -436,6 +460,8 @@ class SessionVault:
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         encrypted = encrypt_blob(self._key, raw)
         _atomic_write_private(self._vault_path, encrypted)
+        st = self._vault_path.stat()
+        self._vault_stat = (st.st_mtime_ns, st.st_size)
 
     def _load_unlocked(self) -> None:
         assert self._vault_path is not None

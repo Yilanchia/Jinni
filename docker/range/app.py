@@ -148,6 +148,25 @@ async def get_order_bola(request: Request) -> JSONResponse:
     return JSONResponse(order, status_code=200)
 
 
+async def patch_order_bola(request: Request) -> JSONResponse:
+    """受控写越权端点（PATCH BOLA）：校验登录态但故意缺少归属校验，不改写基础订单字段。"""
+    principal = _authenticate(request)
+    if principal is None:
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    order_id = request.path_params["order_id"]
+    order = _ORDERS.get(order_id)
+    if order is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    note = ""
+    try:
+        payload = await request.json()
+        if isinstance(payload, dict) and payload.get("note") is not None:
+            note = str(payload["note"])[:200]
+    except (json.JSONDecodeError, ValueError):
+        pass
+    return JSONResponse({**order, "note": note, "updated_by": principal}, status_code=200)
+
+
 async def get_workspace_order(request: Request) -> JSONResponse:
     """② 共享工作区订单（shared_tenancy 陷阱）：user_a 与 user_b 同属 ws_shared。"""
     principal = _authenticate(request)
@@ -305,6 +324,7 @@ def create_range_app() -> Starlette:
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/api/v2/orders/{order_id}", get_order_bola, methods=["GET"]),
+        Route("/api/v2/orders/{order_id}", patch_order_bola, methods=["PATCH"]),
         Route(
             "/api/v2/workspaces/{ws_id}/orders/{order_id}",
             get_workspace_order,

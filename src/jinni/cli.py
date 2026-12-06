@@ -599,6 +599,48 @@ def _cmd_verify_write(args: argparse.Namespace) -> int:
     return EXIT_UNKNOWN_FOUND if result.get("status") == FindingStatus.UNKNOWN.value else EXIT_OK
 
 
+def _cmd_resume(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
+    from jinni.common.config import load_config
+    from jinni.kernel.supervisor import list_resumable_hypotheses
+    from jinni.kernel.trial import resume_indeterminate_trial
+
+    db_path, _ = _paths(args.data_dir)
+    if args.dry_run:
+        _load_task_scope(db_path, args.task_id)
+        items = list_resumable_hypotheses(
+            db_path, args.task_id, hypothesis_id=args.hypothesis_id
+        )
+        print(
+            json.dumps(
+                {"status": "dry_run", "task_id": args.task_id, "resumable": items},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return EXIT_OK
+
+    if not args.auth:
+        raise ValueError("--auth is required unless --dry-run is set")
+    cfg = load_config(args.config)
+    if args.data_dir != _default_data_dir() or Path(args.data_dir) != cfg.data_dir:
+        cfg = replace(cfg, data_dir=Path(args.data_dir))
+    result = resume_indeterminate_trial(
+        cfg,
+        args.task_id,
+        args.auth,
+        hypothesis_id=args.hypothesis_id,
+        thresholds_path=args.thresholds,
+        llm_mode=args.llm_mode,
+        scheme=args.scheme,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    verdicts = result.get("verdicts") or {}
+    has_unknown = any(v == FindingStatus.UNKNOWN.value for v in verdicts.values())
+    return EXIT_UNKNOWN_FOUND if has_unknown else EXIT_OK
+
+
 def _cmd_vault_set(args: argparse.Namespace) -> int:
     if args.principal.strip().lower() == "anon":
         raise ValueError("anon principal cannot hold credentials")
@@ -744,10 +786,19 @@ def _cmd_patrol(args: argparse.Namespace) -> int:
     config = load_config(args.config) if args.config else RuntimeConfig()
     if args.data_dir is not None:
         config = replace(config, data_dir=Path(args.data_dir))
-    result = run_patrol(config, args.task_id, args.file, kind=args.kind, origin=args.origin,
-                        execute=args.execute, auth=args.auth,
-                        webhook=WebhookConfig.load(args.webhook_config),
-                        thresholds_path=args.thresholds, llm_mode=args.llm_mode)
+    result = run_patrol(
+        config,
+        args.task_id,
+        args.file,
+        kind=args.kind,
+        origin=args.origin,
+        execute=args.execute,
+        auth=args.auth,
+        webhook=WebhookConfig.load(args.webhook_config),
+        thresholds_path=args.thresholds,
+        llm_mode=args.llm_mode,
+        scheme=args.scheme,
+    )
     print(json.dumps(result))
     return EXIT_OK
 
@@ -770,6 +821,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_patrol.add_argument("--webhook-config")
     p_patrol.add_argument("--thresholds", default="eval/thresholds.toml")
     p_patrol.add_argument("--llm-mode", choices=("fake", "live"), default="live")
+    p_patrol.add_argument("--scheme", choices=("https", "http"), default="https")
     p_patrol.set_defaults(func=_cmd_patrol)
 
     p_doctor = sub.add_parser("doctor", help="check runtime config and local readiness")
@@ -850,6 +902,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_vw.add_argument("--payload-json", default=None, help="safe JSON object for body writes")
     p_vw.add_argument("--data-dir", default=default_dir)
     p_vw.set_defaults(func=_cmd_verify_write)
+
+    p_res = sub.add_parser(
+        "resume",
+        help="resume INDETERMINATE hypotheses blocked by SESSION_EXPIRED or CSRF_DETECTED",
+    )
+    p_res.add_argument("task_id")
+    p_res.add_argument("--hypothesis-id", default=None)
+    p_res.add_argument("--auth", default=None, help="path to authorization.toml")
+    p_res.add_argument("--config", default="jinni.toml")
+    p_res.add_argument("--thresholds", default="eval/thresholds.toml")
+    p_res.add_argument("--llm-mode", choices=("fake", "live"), default="live")
+    p_res.add_argument("--scheme", choices=("https", "http"), default="https")
+    p_res.add_argument("--data-dir", default=default_dir)
+    p_res.add_argument("--dry-run", action="store_true")
+    p_res.set_defaults(func=_cmd_resume)
 
     p_resolve = sub.add_parser("resolve")
     p_resolve.add_argument("task_id")

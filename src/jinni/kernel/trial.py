@@ -26,6 +26,7 @@ from jinni.kernel.orchestrator import (
     save_host_baseline,
 )
 from jinni.kernel.runtime import Runtime, build_runtime
+from jinni.kernel.supervisor import list_resumable_hypotheses
 from jinni.ledger.intents import IntentStore
 from jinni.ledger.reader import read_all, read_one
 from jinni.packs.webapi.authorization import require_authorized_scope
@@ -417,4 +418,98 @@ def run_approved_write_trial(
             "authorized_by": auth.authorized_by,
             "status": status.value,
             "finding_id": fid,
+        }
+
+
+def resume_indeterminate_trial(
+    config: RuntimeConfig,
+    task_id: str,
+    auth_path: Path | str,
+    *,
+    hypothesis_id: str | None = None,
+    thresholds_path: Path | str = Path("eval/thresholds.toml"),
+    llm_mode: str = "live",
+    scheme: str = "https",
+) -> dict[str, Any]:
+    """Fail-closed resume of SESSION_EXPIRED / CSRF_DETECTED INDETERMINATE hypotheses."""
+    if llm_mode not in ("fake", "live"):
+        raise ConfigError("trial llm_mode must be fake or live")
+    if scheme not in ("https", "http"):
+        raise ConfigError("trial scheme must be https or http")
+    if not config.gateway_url:
+        raise ConfigError("gateway_url must be configured for authorized resume execution")
+    validate_url(config.gateway_url)
+
+    db_path = config.data_dir / "jinni.db"
+    if llm_mode == "live":
+        require_real_mode(db_path, task_id, thresholds_path=thresholds_path)
+
+    task_row = read_one(
+        db_path, "SELECT scope_json, config_json FROM tasks WHERE task_id=?", (task_id,)
+    )
+    if task_row is None:
+        raise ValueError(f"task not found: {task_id!r}")
+    scope = ScopeConfig.model_validate_json(str(task_row[0]))
+    auth = require_authorized_scope(auth_path, scope)
+
+    items = list_resumable_hypotheses(db_path, task_id, hypothesis_id=hypothesis_id)
+    if hypothesis_id is not None and not items:
+        raise ValueError(f"hypothesis {hypothesis_id!r} is not resumable in task {task_id!r}")
+    if not items:
+        return {
+            "status": "no_resumable",
+            "task_id": task_id,
+            "program_name": auth.program_name,
+            "authorized_by": auth.authorized_by,
+            "max_rps": auth.max_rps,
+            "llm_mode": llm_mode,
+            "resumed_hypotheses": [],
+            "verdicts": {},
+            "finding_ids": [],
+            "llm_calls": 0,
+            "http_requests": 0,
+        }
+
+    raw_cfg = json.loads(str(task_row[1] or "{}"))
+    if isinstance(raw_cfg, dict) and "principals" in raw_cfg:
+        principals = PrincipalsConfig.model_validate(raw_cfg["principals"])
+    else:
+        principals = PrincipalsConfig(principals=())
+
+    effective = replace(
+        config,
+        llm=replace(config.llm, mode="fake" if llm_mode == "fake" else "openai_compatible"),
+    )
+    probe_delta = GraphDelta(
+        delta_id=f"resume_{task_id}",
+        task_id=task_id,
+        from_snapshot=None,
+        to_snapshot=f"resume_{task_id}",
+        added=tuple(
+            {"kind": "node", "type": "Endpoint", "node_id": str(item["target_endpoint_node"])}
+            for item in items
+        ),
+        changed=(),
+        removed=(),
+        is_empty=False,
+    )
+    with ExitStack() as stack:
+        rt = stack.enter_context(build_runtime(effective))
+        rt.bind_task(task_id)
+        _ensure_host_baselines(rt, task_id, probe_delta, scheme=scheme)
+        res = rt.supervisor.resume_indeterminate_hypotheses(
+            task_id,
+            egress=rt.egress,
+            principals=principals,
+            scheme=scheme,
+            hypothesis_id=hypothesis_id,
+        )
+        return {
+            "status": "completed",
+            "program_name": auth.program_name,
+            "authorized_by": auth.authorized_by,
+            "max_rps": auth.max_rps,
+            "llm_mode": llm_mode,
+            **res,
+            "http_requests": getattr(rt.egress, "total_attempts", 0),
         }

@@ -86,7 +86,8 @@ function updateCounts(overviewData, inboxData, evalData) {
   const inboxTotal =
     inboxData.findings.length +
     inboxData.unknown_hypotheses.length +
-    inboxData.unknown_intents.length;
+    inboxData.unknown_intents.length +
+    (inboxData.resumable_hypotheses || []).length;
   $("count-inbox").textContent = String(inboxTotal);
   if (evalData && evalData.report) {
     const m = evalData.report.metrics;
@@ -397,6 +398,39 @@ function renderInbox(data) {
       card.append(by, reason, approve);
     }
     resolutionControls(card, record.task_id, record.finding_id, record.status === "NEEDS_HUMAN_INPUT");
+    container.append(card);
+  }
+
+  for (const item of data.resumable_hypotheses || []) {
+    const card = el("article", null, "panel-card");
+    const top = el("div", null, "card-top");
+    top.append(badge("INDETERMINATE"), el("span", `${item.vuln_class} · ${item.reason_code} · ${item.task_id}`, "mono-meta"));
+    card.append(
+      top,
+      el("h3", item.title, "detail-title"),
+      el("p", `${item.hypothesis_id} · 可刷新凭据后仅复测本假设 (epoch=${item.resume_epoch})`, "mono-id")
+    );
+    const resumeBtn = el("button", "凭据已刷新 · 续跑复测", "btn btn-sm");
+    resumeBtn.type = "button";
+    resumeBtn.addEventListener("click", () =>
+      action(
+        resumeBtn,
+        () =>
+          api(
+            `/api/tasks/${encodeURIComponent(item.task_id)}/resume`,
+            "POST",
+            JSON.stringify({ hypothesis_id: item.hypothesis_id })
+          ),
+        (res) => {
+          if (res.status === "cli_required") {
+            notice(`隔离模式下请运行: ${res.command}`);
+          } else {
+            notice(`假设 ${item.hypothesis_id} 续跑完成`);
+          }
+        }
+      )
+    );
+    card.append(resumeBtn);
     container.append(card);
   }
 

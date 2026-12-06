@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ from jinni.eval.harness import run_eval
 from jinni.graph.ekg import EkgStore
 from jinni.kernel.orchestrator import register_artifact
 from jinni.kernel.resolution import UNRESOLVED_INTENT, resolve_finding
+from jinni.kernel.supervisor import list_resumable_hypotheses
 from jinni.ledger import budget
 from jinni.ledger.budget import BudgetLevel
 from jinni.ledger.cas import Cas
@@ -59,6 +60,7 @@ def create_app(
     canaries: Iterable[str] = (),
     golden_dir: Path | str | None = None,
     thresholds_path: Path | str | None = None,
+    resume_runner: Callable[[str, str | None], dict[str, Any]] | None = None,
 ) -> FastAPI:
     root = Path(data_dir)
     db = root / "jinni.db"
@@ -391,6 +393,83 @@ def create_app(
                     "SELECT task_id,intent_id,hypothesis_id,status FROM step_intents"
                     " WHERE " + UNRESOLVED_INTENT
                 ),
+                "resumable_hypotheses": list_resumable_hypotheses(db),
+            }
+        )
+
+    @app.post("/api/tasks/{task_id}/resume")
+    async def resume_task(task_id: str, request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+
+        task_row = read_one(db, "SELECT 1 FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("resume payload too large")
+            body = json.loads(raw) if raw.strip() else {}
+            if not isinstance(body, dict):
+                raise ValueError("resume payload must be an object")
+            raw_hid = body.get("hypothesis_id")
+            if raw_hid is not None:
+                if not isinstance(raw_hid, str) or not raw_hid.strip():
+                    raise ValueError("hypothesis_id must be a non-empty string")
+                hid: str | None = raw_hid.strip()
+                scan(hid)
+            else:
+                hid = None
+        except (ValueError, KeyError, JinniError):
+            raise HTTPException(400, "Invalid resume request") from None
+
+        items = list_resumable_hypotheses(db, task_id, hypothesis_id=hid)
+        if not items:
+            raise HTTPException(400, "No resumable INDETERMINATE hypotheses for task")
+
+        def record_request() -> None:
+            clock = SystemClock()
+            now = clock.now_ms()
+            payload_json = json.dumps(
+                {"hypothesis_id": hid, "resumable_count": len(items)},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            with actions, Writer(db) as writer:
+                writer.run(
+                    lambda conn: conn.execute(
+                        "INSERT INTO events(task_id,ts,kind,ref_id,payload) VALUES (?,?,?,?,?)",
+                        (
+                            task_id,
+                            now,
+                            "CREDENTIAL_REFRESH_REQUESTED",
+                            hid or task_id,
+                            payload_json,
+                        ),
+                    ),
+                    name="workbench_resume_request",
+                )
+
+        await run_in_threadpool(record_request)
+
+        if resume_runner is not None:
+            def run_job() -> dict[str, Any]:
+                with actions:
+                    return resume_runner(task_id, hid)
+
+            try:
+                result = await run_in_threadpool(run_job)
+            except (ValueError, KeyError, JinniError):
+                raise HTTPException(400, "Resume failed; check authorization and vault") from None
+            return checked(result)
+
+        return checked(
+            {
+                "status": "cli_required",
+                "task_id": task_id,
+                "hypothesis_id": hid,
+                "resumable_count": len(items),
+                "command": f"jinni resume {task_id} --auth <authorization.toml>",
             }
         )
 

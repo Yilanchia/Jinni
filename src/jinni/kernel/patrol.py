@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from jinni.common.clock import SystemClock
 from jinni.common.config import RuntimeConfig
@@ -35,6 +38,8 @@ def run_patrol(
     webhook: WebhookConfig | None = None,
     thresholds_path: Path | str = "eval/thresholds.toml",
     llm_mode: str = "live",
+    scheme: str = "https",
+    transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
     if kind not in ("recon", "js"):
         raise ValueError("Patrol input must be recon or js")
@@ -75,6 +80,7 @@ def run_patrol(
         "llm_calls": 0,
         "http_requests": 0,
         "notifications": 0,
+        "deduplicated": 0,
         "status": "no_delta" if delta.is_empty else "imported",
     }
     if delta.is_empty or not execute:
@@ -86,7 +92,12 @@ def run_patrol(
         )
     }
     trial = run_authorized_trial(
-        config, task_id, auth, thresholds_path=thresholds_path, llm_mode=llm_mode
+        config,
+        task_id,
+        auth,
+        thresholds_path=thresholds_path,
+        llm_mode=llm_mode,
+        scheme=scheme,
     )
     result.update(
         status=trial.get("status", "completed"),
@@ -100,5 +111,43 @@ def run_patrol(
         ):
             if before.get(row[0]) != row[1]:
                 record = FindingRecord.model_validate_json(row[1])
-                result["notifications"] += int(notify_finding(webhook, record))
+                dedup_key = f"{record.finding_id}:{record.status.value}:{record.vuln_class.value}"
+                already_sent = read_one(
+                    db,
+                    "SELECT 1 FROM events WHERE task_id=? AND kind='WEBHOOK_NOTIFICATION_SENT'"
+                    " AND ref_id=? AND json_extract(payload, '$.dedup_key')=? LIMIT 1",
+                    (task_id, str(record.finding_id), dedup_key),
+                )
+                if already_sent is not None:
+                    result["deduplicated"] += 1
+                    continue
+                sent = (
+                    notify_finding(webhook, record, transport=transport)
+                    if transport is not None
+                    else notify_finding(webhook, record)
+                )
+                if sent:
+                    result["notifications"] += 1
+                    event_payload = json.dumps(
+                        {
+                            "finding_id": str(record.finding_id),
+                            "status": record.status.value,
+                            "vuln_class": record.vuln_class.value,
+                            "dedup_key": dedup_key,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                    ts = SystemClock().now_ms()
+                    with Writer(db) as writer:
+                        writer.run(
+                            lambda conn, fid=str(record.finding_id), ep=event_payload, now=ts: (
+                                conn.execute(
+                                    "INSERT INTO events(task_id,ts,kind,ref_id,payload)"
+                                    " VALUES (?,?,?,?,?)",
+                                    (task_id, now, "WEBHOOK_NOTIFICATION_SENT", fid, ep),
+                                )
+                            ),
+                            name="patrol_webhook_sent",
+                        )
     return result

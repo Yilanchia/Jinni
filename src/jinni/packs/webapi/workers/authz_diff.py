@@ -123,7 +123,10 @@ class AuthzDiffWorker:
                 if p.lower() in allowed_by_lower
             ]
             if not whitelisted_owners:
-                if plan.vuln_class is VulnClass.UNAUTH and allowed_by_lower:
+                if not non_anon_observed and allowed_by_lower:
+                    # 无 HAR 主体观测的灰盒源码/OpenAPI/测绘端点，回退至任务白名单首主体
+                    owner = next(iter(allowed_by_lower.values()))
+                elif plan.vuln_class is VulnClass.UNAUTH and allowed_by_lower:
                     # 仅在匿名流量观测到的 UNAUTH 端点，允许借用任务白名单首主体作正样本基线
                     owner = next(iter(allowed_by_lower.values()))
                 else:

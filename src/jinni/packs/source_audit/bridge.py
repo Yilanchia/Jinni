@@ -49,6 +49,7 @@ class SourceRouteHint(ContractModel):
     auth_decorators: tuple[str, ...] = ()
     missing_auth_hint: bool = False
     sensitive_field_pointers: tuple[str, ...] = ()
+    sample_id_hint: str | None = None
 
 
 def _normalize_route_path(raw_path: str) -> tuple[str, str | None]:
@@ -97,22 +98,70 @@ def _extract_dict_pointers(
                 return
 
 
-def _extract_return_pointers(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, ...]:
-    pointers: list[str] = []
-    for sub in ast.walk(fn_node):
-        if not isinstance(sub, ast.Return) or sub.value is None:
+def _extract_module_dict_hints(
+    tree: ast.Module,
+) -> dict[str, tuple[tuple[str, ...], str | None]]:
+    """提取模块级样本字典的字段指针与首个字符串键值提示（如 _ORDERS）。"""
+    out: dict[str, tuple[tuple[str, ...], str | None]] = {}
+    for node in tree.body:
+        target_name: str | None = None
+        val_node: ast.expr | None = None
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            target_name = node.targets[0].id
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            val_node = node.value
+        if not target_name or not isinstance(val_node, ast.Dict):
             continue
-        val = sub.value
-        if isinstance(val, ast.Dict):
-            _extract_dict_pointers(val, out=pointers)
-        elif isinstance(val, ast.Call):
-            for arg in val.args:
-                if isinstance(arg, ast.Dict):
-                    _extract_dict_pointers(arg, out=pointers)
-            for kw in val.keywords:
-                if kw.arg in ("content", "data") and isinstance(kw.value, ast.Dict):
-                    _extract_dict_pointers(kw.value, out=pointers)
-    return tuple(sorted(pointers)[:16])
+        pointers: list[str] = []
+        sample_id: str | None = None
+        for k_node, v_node in zip(val_node.keys, val_node.values, strict=False):
+            if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                if sample_id is None and k_node.value.strip():
+                    sample_id = k_node.value.strip()
+            elif isinstance(k_node, ast.Tuple) and sample_id is None:
+                for elt in reversed(k_node.elts):
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value:
+                        sample_id = elt.value.strip()
+                        break
+            if isinstance(v_node, ast.Dict):
+                _extract_dict_pointers(v_node, out=pointers)
+        if pointers or sample_id is not None:
+            out[target_name] = (tuple(sorted(pointers)[:16]), sample_id)
+    return out
+
+
+def _extract_return_pointers(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    module_dicts: dict[str, tuple[tuple[str, ...], str | None]] | None = None,
+) -> tuple[tuple[str, ...], str | None]:
+    pointers: list[str] = []
+    sample_id: str | None = None
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Return) and sub.value is not None:
+            val = sub.value
+            if isinstance(val, ast.Dict):
+                _extract_dict_pointers(val, out=pointers)
+            elif isinstance(val, ast.Call):
+                for arg in val.args:
+                    if isinstance(arg, ast.Dict):
+                        _extract_dict_pointers(arg, out=pointers)
+                for kw in val.keywords:
+                    if kw.arg in ("content", "data") and isinstance(kw.value, ast.Dict):
+                        _extract_dict_pointers(kw.value, out=pointers)
+        if module_dicts and isinstance(sub, ast.Name) and sub.id in module_dicts:
+            dict_ptrs, dict_sample = module_dicts[sub.id]
+            for ptr in dict_ptrs:
+                if ptr not in pointers and len(pointers) < 16:
+                    pointers.append(ptr)
+            if sample_id is None and dict_sample is not None:
+                sample_id = dict_sample
+    return tuple(sorted(pointers)[:16]), sample_id
 
 
 def _extract_py_auth_guards(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, ...]:
@@ -139,6 +188,13 @@ def _extract_py_auth_guards(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> 
         d_src = ast.unparse(d)
         if _AUTH_KW_RE.search(d_src) and d_src not in guards:
             guards.append(d_src)
+
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Call):
+            fn_src = ast.unparse(sub.func)
+            leaf_name = fn_src.rsplit(".", 1)[-1]
+            if _AUTH_KW_RE.search(leaf_name) and fn_src not in guards:
+                guards.append(fn_src)
     return tuple(guards)
 
 
@@ -180,6 +236,34 @@ def _extract_py_route_decorator(dec: ast.expr) -> tuple[list[str], str] | None:
     return methods, raw_path
 
 
+def _extract_starlette_route_call(
+    call: ast.Call,
+) -> tuple[str, str, list[str]] | None:
+    func_src = ast.unparse(call.func)
+    if func_src != "Route" and not func_src.endswith(".Route"):
+        return None
+    if len(call.args) < 2:
+        return None
+    path_arg, endpoint_arg = call.args[0], call.args[1]
+    if not isinstance(path_arg, ast.Constant) or not isinstance(path_arg.value, str):
+        return None
+    if not isinstance(endpoint_arg, ast.Name):
+        return None
+    methods = ["GET"]
+    for kw in call.keywords:
+        if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+            parsed = [
+                elt.value.strip().upper()
+                for elt in kw.value.elts
+                if isinstance(elt, ast.Constant)
+                and isinstance(elt.value, str)
+                and elt.value.strip()
+            ]
+            if parsed:
+                methods = parsed
+    return path_arg.value, endpoint_arg.id, methods
+
+
 def _extract_python_hints(text: str, rel_path: str) -> list[SourceRouteHint]:
     try:
         tree = ast.parse(text)
@@ -188,17 +272,21 @@ def _extract_python_hints(text: str, rel_path: str) -> list[SourceRouteHint]:
 
     hints: list[SourceRouteHint] = []
     fn_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    fn_by_name: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             fn_nodes.append(node)
+            fn_by_name[node.name] = node
         elif isinstance(node, ast.ClassDef):
             for sub in node.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     fn_nodes.append(sub)
 
+    module_dicts = _extract_module_dict_hints(tree)
+
     for fn in fn_nodes:
         guards = _extract_py_auth_guards(fn)
-        ptrs = _extract_return_pointers(fn)
+        ptrs, sample_id = _extract_return_pointers(fn, module_dicts)
         for dec in fn.decorator_list:
             extracted = _extract_py_route_decorator(dec)
             if extracted is None:
@@ -216,8 +304,38 @@ def _extract_python_hints(text: str, rel_path: str) -> list[SourceRouteHint]:
                         line=dec.lineno,
                         auth_decorators=guards,
                         sensitive_field_pointers=ptrs,
+                        sample_id_hint=sample_id,
                     )
                 )
+
+    for sub in ast.walk(tree):
+        if not isinstance(sub, ast.Call):
+            continue
+        parsed_route = _extract_starlette_route_call(sub)
+        if parsed_route is None:
+            continue
+        raw_path, handler_name, methods = parsed_route
+        norm_path, id_name = _normalize_route_path(raw_path)
+        fn = fn_by_name.get(handler_name)
+        guards = _extract_py_auth_guards(fn) if fn is not None else ()
+        ptrs, sample_id = (
+            _extract_return_pointers(fn, module_dicts) if fn is not None else ((), None)
+        )
+        line = fn.lineno if fn is not None else sub.lineno
+        for method in methods:
+            hints.append(
+                SourceRouteHint(
+                    method=method,
+                    path_template=norm_path,
+                    id_param_name=id_name,
+                    handler_name=handler_name,
+                    rel_path=rel_path,
+                    line=line,
+                    auth_decorators=guards,
+                    sensitive_field_pointers=ptrs,
+                    sample_id_hint=sample_id,
+                )
+            )
     return hints
 
 
@@ -354,16 +472,15 @@ def source_hints_to_ekg_batch(
         add_edge("Endpoint", ep_key, "Artifact", art_key, "DEFINED_IN")
         if h.id_param_name:
             param_key = f"{ep_key}::path:{h.id_param_name}"
-            add_node(
-                "Parameter",
-                param_key,
-                {
-                    "where": "path",
-                    "name": h.id_param_name,
-                    "param_kind": "object_id",
-                    "sources": ["SOURCE_AUDIT"],
-                },
-            )
+            param_attrs: dict[str, Any] = {
+                "where": "path",
+                "name": h.id_param_name,
+                "param_kind": "object_id",
+                "sources": ["SOURCE_AUDIT"],
+            }
+            if h.sample_id_hint is not None:
+                param_attrs["sample_values"] = [h.sample_id_hint]
+            add_node("Parameter", param_key, param_attrs)
             add_edge("Endpoint", ep_key, "Parameter", param_key, "HAS_PARAM")
 
     return EkgIngestBatch(nodes=tuple(nodes.values()), edges=tuple(edges.values()))

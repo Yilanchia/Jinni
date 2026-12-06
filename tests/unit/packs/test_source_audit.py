@@ -518,3 +518,88 @@ def test_greybox_source_to_supervisor_confirmed_e2e(tmp_ledger, tmp_path: Path, 
     assert list(res.verdicts.values()) == [FindingStatus.CONFIRMED]
     f_rows = read_all(tmp_ledger.db_path, "SELECT 1 FROM findings WHERE task_id=?", (task_id,))
     assert len(f_rows) == 1
+
+
+def test_starlette_route_extraction_on_docker_range_and_greybox_bola() -> None:
+    import json
+
+    from jinni.common.clock import SystemClock
+    from jinni.common.idgen import UlidIdGen
+    from jinni.contracts.enums import VulnClass
+    from jinni.llm.router import FakeLLMProvider, LLMResponse, TieredLLMRouter
+    from jinni.packs.source_audit import extract_source_route_hints, source_hints_to_ekg_batch
+    from jinni.packs.webapi.principals import PrincipalEntry, PrincipalsConfig
+    from jinni.packs.webapi.workers.authz_diff import AuthzDiffWorker
+    from jinni.packs.webapi.workers.base import EndpointCandidate
+
+    range_dir = Path(__file__).resolve().parents[3] / "docker" / "range"
+    hints = extract_source_route_hints(range_dir)
+    by_ep = {(h.method, h.path_template): h for h in hints}
+
+    get_order = by_ep[("GET", "/api/v2/orders/{id}")]
+    patch_order = by_ep[("PATCH", "/api/v2/orders/{id}")]
+    unauth_billing = by_ep[("GET", "/api/v2/admin/billing/{id}")]
+
+    assert get_order.id_param_name == "order_id"
+    assert get_order.sample_id_hint == "1001"
+    assert get_order.missing_auth_hint is False
+    assert "/receiver_phone" in get_order.sensitive_field_pointers
+
+    assert patch_order.id_param_name == "order_id"
+    assert patch_order.sample_id_hint == "1001"
+    assert "/receiver_phone" in patch_order.sensitive_field_pointers
+
+    assert unauth_billing.missing_auth_hint is True
+    assert unauth_billing.sample_id_hint == "3001"
+    assert "/tax_id" in unauth_billing.sensitive_field_pointers
+
+    batch = source_hints_to_ekg_batch(hints, host="127.0.0.1:8000")
+    param_nodes = [
+        n for n in batch.nodes if n.type == "Parameter" and "orders/{id}" in n.canonical_key
+    ]
+    assert param_nodes and param_nodes[0].attrs["sample_values"] == ["1001"]
+
+    # Greybox BOLA without HAR observed_principals falls back to whitelisted PrincipalsConfig
+    cand = EndpointCandidate(
+        node_id="ep_patch",
+        canonical_key="PATCH 127.0.0.1:8000 /api/v2/orders/{id}",
+        method="PATCH",
+        host="127.0.0.1:8000",
+        path_template="/api/v2/orders/{id}",
+        observed_principals=(),
+        id_param_where="path",
+        id_param_name="order_id",
+        sample_resource_id="1001",
+    )
+    principals = PrincipalsConfig(
+        shared_tenancy="NO",
+        principals=(
+            PrincipalEntry(principal="user_a", role="member"),
+            PrincipalEntry(principal="user_b", role="member"),
+        ),
+    )
+    fake = FakeLLMProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "vuln_class": "BOLA",
+                        "other_principal": "user_b",
+                        "sensitive_fields": ["/receiver_phone"],
+                    }
+                )
+            )
+        ]
+    )
+    idgen = UlidIdGen(SystemClock())
+    contract = AuthzDiffWorker(TieredLLMRouter(fake)).build_contract(
+        contract_id=idgen.new_id("ctr"),
+        hypothesis_id=idgen.new_id("hyp"),
+        vuln_class=VulnClass.BOLA,
+        candidate=cand,
+        principals=principals,
+    )
+    assert contract.binding.owner_principal == "user_a"
+    assert contract.other_principal == "user_b"
+    assert contract.binding.resource_id_owned == "1001"
+
