@@ -18,6 +18,7 @@ x-runtime: &runtime
 services:
   jinni-ui:
     <<: *runtime
+    networks: [jinni-internal, jinni-edge]
     command: [uvicorn, jinni.web.production:create_app, --factory, --host, "0.0.0.0", --port, "8080", --no-proxy-headers]
     ports: ["127.0.0.1:8080:8080"]
     volumes:
@@ -30,7 +31,6 @@ services:
   egress-gateway:
     <<: *runtime
     command: [jinni, gateway, serve, --host, "0.0.0.0", --port, "8787", --scope, /config/scope.toml, --data-dir, /data, --vault-file, /vault/sessions.json, --key-file, /vault/key]
-    ports: ["127.0.0.1:8787:8787"]
     volumes:
       - ./data:/data
       - ./vault:/vault:ro
@@ -41,3 +41,5 @@ services:
 networks:
   jinni-internal:
     internal: true
+  jinni-edge:
+    driver: bridge

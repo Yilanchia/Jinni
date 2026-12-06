@@ -8,5 +8,6 @@ data
 vault
 deploy
 webhooks.toml
+jinni.toml
 .env
 .env.*

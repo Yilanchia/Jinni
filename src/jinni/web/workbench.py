@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 from collections.abc import Iterable
 from pathlib import Path
@@ -15,16 +16,32 @@ from fastapi.staticfiles import StaticFiles
 
 from jinni.common.clock import SystemClock
 from jinni.common.errors import JinniError
-from jinni.contracts.artifact import MAX_SPAN_LINES, SpanRef
+from jinni.common.idgen import UlidIdGen
+from jinni.contracts.artifact import MAX_SPAN_LINES, Artifact, SpanRef
+from jinni.contracts.enums import ArtifactKind, Trust
 from jinni.contracts.finding import FindingRecord
+from jinni.contracts.ledger import BudgetLimits
 from jinni.eval.harness import run_eval
+from jinni.graph.ekg import EkgStore
+from jinni.kernel.orchestrator import register_artifact
 from jinni.kernel.resolution import UNRESOLVED_INTENT, resolve_finding
+from jinni.ledger import budget
+from jinni.ledger.budget import BudgetLevel
 from jinni.ledger.cas import Cas
 from jinni.ledger.db import init_db
 from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
 from jinni.materials.read_l2 import read_locator
-from jinni.report.render import CredentialLeakError, assert_no_credentials
+from jinni.packs.webapi.har import ScopeConfig
+from jinni.packs.webapi.js_extract import parse_js_file
+from jinni.packs.webapi.openapi import parse_openapi_text
+from jinni.packs.webapi.recon import parse_recon_file
+from jinni.report.render import (
+    CredentialLeakError,
+    assert_no_credentials,
+    render_json,
+    render_src_report,
+)
 from jinni.web.demo import import_har, seed_demo
 
 STATIC = Path(__file__).with_name("static")
@@ -142,6 +159,215 @@ def create_app(
                 ),
                 "budgets": rows("SELECT * FROM budgets ORDER BY task_id,level,owner_id"),
                 "events": rows("SELECT * FROM events ORDER BY event_id DESC LIMIT 100"),
+            }
+        )
+
+    @app.post("/api/tasks")
+    async def create_task(request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("task payload too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("task payload must be an object")
+            raw_name = body.get("name")
+            if not isinstance(raw_name, str) or not 1 <= len(raw_name.strip()) <= 200:
+                raise ValueError("task name must be 1..200 characters")
+            name = raw_name.strip()
+            scan(name)
+
+            raw_hosts = body.get("allowed_hosts")
+            if not isinstance(raw_hosts, list) or not raw_hosts:
+                raise ValueError("allowed_hosts must be a non-empty list")
+            allowed_hosts = tuple(
+                str(h).strip() for h in raw_hosts if isinstance(h, str) and str(h).strip()
+            )
+            if not allowed_hosts:
+                raise ValueError("allowed_hosts must contain at least one host")
+            for host in allowed_hosts:
+                scan(host)
+            raw_excl = body.get("excluded_hosts") or []
+            if not isinstance(raw_excl, list):
+                raise ValueError("excluded_hosts must be a list")
+            excluded_hosts = tuple(
+                str(h).strip() for h in raw_excl if isinstance(h, str) and str(h).strip()
+            )
+            raw_ports = body.get("allowed_ports") or []
+            if not isinstance(raw_ports, list):
+                raise ValueError("allowed_ports must be a list")
+            scope = ScopeConfig(
+                allowed_hosts=allowed_hosts,
+                excluded_hosts=excluded_hosts,
+                allowed_ports=tuple(int(p) for p in raw_ports),
+            )
+            limits = BudgetLimits(
+                max_steps=int(body.get("max_steps", 200)),
+                max_prompt_tokens=int(body.get("max_prompt_tokens", 100_000)),
+                max_completion_tokens=int(body.get("max_completion_tokens", 20_000)),
+                max_http_requests=int(body.get("max_http_requests", 200)),
+            )
+
+            def execute() -> dict[str, Any]:
+                clock = SystemClock()
+                idgen = UlidIdGen(clock)
+                tid = idgen.new_id("tsk")
+                bid = idgen.new_id("bud")
+                now = clock.now_ms()
+                with actions, Writer(db) as writer:
+
+                    def _txn(conn: Any) -> None:
+                        conn.execute(
+                            "INSERT INTO tasks(task_id,name,state,scope_json,created_at,updated_at)"
+                            " VALUES (?,?,?,?,?,?)",
+                            (tid, name, "CREATED", scope.model_dump_json(), now, now),
+                        )
+                        budget.create(
+                            conn,
+                            budget_id=bid,
+                            task_id=tid,
+                            level=BudgetLevel.TASK,
+                            owner_id=tid,
+                            limits=limits,
+                        )
+
+                    writer.run(_txn, name="workbench_task_create")
+                return {
+                    "task_id": tid,
+                    "name": name,
+                    "allowed_hosts": list(scope.allowed_hosts),
+                }
+
+            result = await run_in_threadpool(execute)
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(
+                400, "Invalid task configuration; check name, allowed_hosts and budget"
+            ) from None
+        return checked(result)
+
+    @app.post("/api/tasks/{task_id}/import")
+    async def import_assets(
+        task_id: str,
+        request: Request,
+        kind: str = Query(...),
+        origin: str | None = Query(default=None),
+    ) -> Response:
+        from starlette.concurrency import run_in_threadpool
+
+        if kind not in ("openapi", "recon", "js"):
+            raise HTTPException(400, "Unsupported import kind; expected openapi, recon or js")
+        if kind == "js" and not (origin and origin.strip()):
+            raise HTTPException(400, "JS import requires origin parameter")
+
+        content = bytearray()
+        async for chunk in request.stream():
+            content.extend(chunk)
+            if len(content) > MAX_UPLOAD:
+                raise HTTPException(413, "Upload exceeds 8 MiB limit")
+
+        task_row = read_one(db, "SELECT scope_json FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        scope = ScopeConfig.model_validate_json(str(task_row["scope_json"]))
+
+        try:
+            text_data = bytes(content).decode("utf-8", errors="strict")
+
+            def execute() -> dict[str, Any]:
+                if kind == "openapi":
+                    default_host = (
+                        scope.allowed_hosts[0] if scope.allowed_hosts else "api.example.com"
+                    )
+                    oa_res = parse_openapi_text(
+                        text_data,
+                        trust=Trust.TRUSTED_LOCAL,
+                        default_host=default_host,
+                    )
+                    batch = oa_res.batch
+                    art_kind = ArtifactKind.OPENAPI
+                    source_kind = "OPENAPI"
+                elif kind == "recon":
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        path = Path(tmpdir) / "input.jsonl"
+                        path.write_text(text_data, encoding="utf-8")
+                        batch = parse_recon_file(path, scope=scope).batch
+                    art_kind = ArtifactKind.RECON_JSON
+                    source_kind = "RECON"
+                else:
+                    assert origin is not None
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        path = Path(tmpdir) / "input.js"
+                        path.write_text(text_data, encoding="utf-8")
+                        batch = parse_js_file(path, origin=origin.strip(), scope=scope)
+                    art_kind = ArtifactKind.SOURCE
+                    source_kind = "JS_BUNDLE"
+
+                clock = SystemClock()
+                idgen = UlidIdGen(clock)
+                payload = batch.model_dump_json().encode("utf-8")
+                art = Artifact(
+                    artifact_id=idgen.new_id("art"),
+                    kind=art_kind,
+                    trust=Trust.TRUSTED_LOCAL if kind == "openapi" else Trust.UNTRUSTED_EXTERNAL,
+                    sha256=cas.put(payload),
+                    size_bytes=len(payload),
+                    media_type="application/json",
+                    parent_id=None,
+                    sanitized=True,
+                )
+                with actions, Writer(db) as writer:
+                    aid = register_artifact(writer, clock, task_id=task_id, artifact=art)
+                    sid, delta = EkgStore(writer, clock, idgen).ingest(
+                        task_id, source_kind, batch, source_artifact_id=aid
+                    )
+                return {
+                    "task_id": task_id,
+                    "snapshot_id": sid,
+                    "delta_empty": delta.is_empty,
+                    "added": len(delta.added),
+                    "changed": len(delta.changed),
+                }
+
+            result = await run_in_threadpool(execute)
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "Invalid or unusable import payload") from None
+        return checked(result)
+
+    @app.get("/api/tasks/{task_id}/findings/{finding_id}/export")
+    def export_finding(
+        task_id: str,
+        finding_id: str,
+        format: str = Query(default="md"),
+    ) -> Response:
+        if format not in ("md", "json"):
+            raise HTTPException(400, "Export format must be md or json")
+        row = read_one(
+            db,
+            "SELECT f.record_json, t.name FROM findings f JOIN tasks t ON f.task_id=t.task_id "
+            "WHERE f.task_id=? AND f.finding_id=?",
+            (task_id, finding_id),
+        )
+        if row is None:
+            raise HTTPException(404, "Finding not found")
+        record = FindingRecord.model_validate_json(str(row["record_json"]))
+        try:
+            if format == "md":
+                content = render_src_report(
+                    record, task_name=str(row["name"]), canaries=secrets
+                )
+            else:
+                content = render_json([record], canaries=secrets)
+        except CredentialLeakError:
+            return checked({"detail": "Output blocked by credential check"}, 500)
+        return checked(
+            {
+                "task_id": task_id,
+                "finding_id": finding_id,
+                "format": format,
+                "filename": f"jinni-{finding_id}.{format}",
+                "content": content,
             }
         )
 

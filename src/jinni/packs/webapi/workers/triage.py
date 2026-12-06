@@ -28,6 +28,7 @@ _TRIAGE_SYSTEM_PROMPT = (
     "or path_template contains {id}). For routes without resource IDs (e.g. _debug/admin/export), "
     "propose UNAUTH ONLY if response_field_pointers indicate sensitive/private data; skip public "
     "collection/list endpoints without resource IDs or sensitive fields. "
+    "If source_missing_auth_hint is true, prioritize that endpoint as HIGH priority. "
     "NEVER output status, verdict, or CONFIRMED; only propose candidates for independent Verifier."
 )
 

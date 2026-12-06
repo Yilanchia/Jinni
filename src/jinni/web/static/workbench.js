@@ -103,7 +103,15 @@ function renderOverview(data) {
   );
 
   $("tasks").replaceChildren();
+  const taskSelect = $("import-task-select");
+  const prevSelected = taskSelect ? taskSelect.value : "";
+  if (taskSelect) taskSelect.replaceChildren();
   for (const task of data.tasks) {
+    if (taskSelect) {
+      const opt = el("option", `${task.name} (${task.task_id})`);
+      opt.value = task.task_id;
+      taskSelect.append(opt);
+    }
     const card = el("article", null, "panel-card");
     const top = el("div", null, "card-top");
     top.append(el("h3", task.name, "card-title"), badge(task.state));
@@ -121,6 +129,15 @@ function renderOverview(data) {
       card.append(block);
     }
     $("tasks").append(card);
+  }
+  if (taskSelect) {
+    if (prevSelected && data.tasks.some((t) => t.task_id === prevSelected)) {
+      taskSelect.value = prevSelected;
+    } else if (!data.tasks.length) {
+      const opt = el("option", "请先新建或加载任务");
+      opt.value = "";
+      taskSelect.append(opt);
+    }
   }
   if (!data.tasks.length) {
     empty($("tasks"), "暂无任务，可前往「靶场与评测」运行 7 场景本地靶场或加载演示数据。");
@@ -233,6 +250,43 @@ function renderFindingDetail(record) {
     )
   );
   container.append(costBlock);
+
+  const exportBlock = el("div", null, "detail-block export-bar");
+  for (const fmt of [
+    { id: "md", label: "下载脱敏 SRC 报告 (.md)" },
+    { id: "json", label: "下载 JSON 报告 (.json)" },
+  ]) {
+    const btn = el("button", fmt.label, "btn btn-sm");
+    btn.type = "button";
+    btn.addEventListener("click", () => downloadFindingExport(btn, record.task_id, record.finding_id, fmt.id));
+    exportBlock.append(btn);
+  }
+  container.append(exportBlock);
+}
+
+async function downloadFindingExport(button, taskId, findingId, format) {
+  button.disabled = true;
+  notice(`正在生成脱敏 ${format.toUpperCase()} 报告…`);
+  try {
+    const res = await api(
+      `/api/tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/export?format=${encodeURIComponent(format)}`
+    );
+    const mime = format === "md" ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8";
+    const blob = new Blob([res.content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = res.filename || `jinni-${findingId}.${format}`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notice(`已生成脱敏报告 ${link.download}`);
+  } catch (e) {
+    notice(e.message, true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderFindings() {
@@ -559,6 +613,58 @@ $("har-file").addEventListener("change", async () => {
     );
   });
   $("har-file").value = "";
+});
+
+$("create-task-btn").addEventListener("click", () =>
+  action(
+    $("create-task-btn"),
+    async () => {
+      const name = ($("new-task-name").value || "").trim();
+      const hosts = ($("new-task-hosts").value || "")
+        .split(",")
+        .map((h) => h.trim())
+        .filter(Boolean);
+      if (!name) throw new Error("请填写任务名称");
+      if (!hosts.length) throw new Error("请至少填写一个授权域名");
+      const created = await api(
+        "/api/tasks",
+        "POST",
+        JSON.stringify({ name, allowed_hosts: hosts })
+      );
+      $("new-task-name").value = "";
+      $("new-task-hosts").value = "";
+      return created;
+    },
+    (res) => {
+      if ($("import-task-select")) $("import-task-select").value = res.task_id;
+      notice(`已创建授权任务 ${res.name} (${res.task_id})`);
+    }
+  )
+);
+
+$("asset-file").addEventListener("change", async () => {
+  const file = $("asset-file").files[0];
+  if (!file) return;
+  await action(
+    $("asset-file"),
+    async () => {
+      const tid = ($("import-task-select").value || "").trim();
+      const kind = $("import-kind-select").value;
+      const origin = ($("import-origin-input").value || "").trim();
+      if (!tid) throw new Error("请先选择或创建目标任务");
+      if (file.size > 8 * 1024 * 1024) throw new Error("文件超过 8 MiB 上限");
+      if (kind === "js" && !origin) throw new Error("JS 导入必须填写源站 Origin");
+      let path = `/api/tasks/${encodeURIComponent(tid)}/import?kind=${encodeURIComponent(kind)}`;
+      if (origin) path += `&origin=${encodeURIComponent(origin)}`;
+      return api(path, "POST", await file.arrayBuffer());
+    },
+    (res) => {
+      notice(
+        `已导入至 ${res.task_id} · snapshot=${res.snapshot_id} · ${res.delta_empty ? "无增量变化" : `新增 ${res.added} / 变更 ${res.changed}`}`
+      );
+    }
+  );
+  $("asset-file").value = "";
 });
 
 refresh().catch((e) => notice(e.message, true));

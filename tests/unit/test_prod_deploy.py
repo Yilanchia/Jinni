@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -12,12 +14,16 @@ def test_compose_security():
     assert doc["networks"]["jinni-internal"]["internal"] is True
     for service in doc["services"].values():
         assert service["read_only"] is True and service["user"] == "10001:10001"
-        assert service["networks"] == ["jinni-internal"]
+        assert "jinni-internal" in service["networks"]
         assert service["cap_drop"] == ["ALL"]
-        assert all(p.startswith("127.0.0.1:") for p in service["ports"])
         assert "./data:/data" in service["volumes"]
-    assert "./vault:/vault:ro" in doc["services"]["egress-gateway"]["volumes"]
-    assert all("vault" not in m for m in doc["services"]["jinni-ui"]["volumes"])
+    gw = doc["services"]["egress-gateway"]
+    assert gw["networks"] == ["jinni-internal"]
+    assert "ports" not in gw
+    assert "./vault:/vault:ro" in gw["volumes"]
+    ui = doc["services"]["jinni-ui"]
+    assert all(p.startswith("127.0.0.1:") for p in ui["ports"])
+    assert all("vault" not in m for m in ui["volumes"])
 
 
 def test_container_ui_factory(tmp_path, monkeypatch):
@@ -25,3 +31,10 @@ def test_container_ui_factory(tmp_path, monkeypatch):
     with TestClient(create_app(), base_url="http://127.0.0.1") as client:
         assert client.get("/api/overview").json()["tasks"] == []
         assert client.get("/api/overview", headers={"Host": "evil.example"}).status_code == 403
+
+
+def test_cold_import_production_module():
+    subprocess.run(
+        [sys.executable, "-c", "import jinni.web.production"],
+        check=True,
+    )

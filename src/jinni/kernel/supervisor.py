@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +37,7 @@ from jinni.contracts.enums import (
 from jinni.contracts.finding import CostMetrics, FindingRecord
 from jinni.contracts.ledger import BudgetCharge, StepIntent, StepReceipt
 from jinni.contracts.verification import (
+    ParamLoc,
     ReplaySet,
     Verdict,
 )
@@ -76,6 +79,23 @@ from jinni.packs.webapi.workers.base import (
     WorkerPermissionError,
 )
 from jinni.packs.webapi.workers.triage import SurfaceTriageWorker
+from jinni.report.render import assert_no_credentials
+
+
+def _build_rest_body_b64(
+    id_param: ParamLoc,
+    resource_id: str,
+    *,
+    base_payload: Mapping[str, Any] | None = None,
+) -> str | None:
+    if base_payload is None and id_param.where != "body":
+        return None
+    doc: dict[str, Any] = dict(base_payload or {})
+    if id_param.where == "body":
+        doc[id_param.name] = resource_id
+    encoded = json.dumps(doc, ensure_ascii=False, sort_keys=True)
+    assert_no_credentials(encoded)
+    return base64.b64encode(encoded.encode("utf-8")).decode("ascii")
 
 
 class WorkerPtgHandle:
@@ -218,6 +238,18 @@ class Supervisor:
         gql_fp = tuple(p for p in raw_fp if isinstance(p, (str, int)))
         raw_ptrs = ep_attrs.get("response_field_pointers") or []
         resp_ptrs = tuple(str(p) for p in raw_ptrs if isinstance(p, str))[:32]
+        src_hints = ep_attrs.get("source_hints")
+        src_defined_at: str | None = None
+        src_missing_auth = False
+        src_guards: tuple[str, ...] = ()
+        if isinstance(src_hints, dict):
+            rel = src_hints.get("rel_path")
+            line = src_hints.get("line")
+            if isinstance(rel, str) and rel:
+                src_defined_at = f"{rel}:{line}" if isinstance(line, int) else rel
+            src_missing_auth = bool(src_hints.get("missing_auth_hint", False))
+            raw_guards = src_hints.get("auth_decorators") or []
+            src_guards = tuple(str(g) for g in raw_guards if isinstance(g, str))[:8]
         return EndpointCandidate(
             node_id=ep_id,
             canonical_key=ep_key,
@@ -251,6 +283,9 @@ class Supervisor:
             ),
             response_field_pointers=resp_ptrs,
             extracted_facts=facts,
+            source_defined_at=src_defined_at,
+            source_missing_auth_hint=src_missing_auth,
+            source_auth_guards=src_guards,
         )
 
     def _load_delta_candidates(
@@ -325,6 +360,7 @@ class Supervisor:
             idempotency_key="pending",
             method=method,  # type: ignore[arg-type]
             url=url,  # type: ignore[arg-type]
+            headers={"Content-Type": "application/json"} if body_b64 is not None else {},
             body_b64=body_b64,
             principal=principal,
             action_risk=action_risk,
@@ -736,6 +772,7 @@ class Supervisor:
         action_risk: ActionRisk,
         approval: ApprovalRef | None,
         write_approved: bool,
+        write_payload: Mapping[str, Any] | None = None,
     ) -> tuple[FindingStatus, str, int]:
         """在假设已进入 INVESTIGATING 后执行 Contract 构建、三槽位重放与独立 Verifier 裁决。"""
         hid = hypothesis_id
@@ -843,12 +880,14 @@ class Supervisor:
         pos_body_b64 = (
             _build_graphql_body_b64(gql_detail, b.id_param, b.resource_id_owned)
             if contract.protocol == "GRAPHQL"
-            else None
+            else _build_rest_body_b64(b.id_param, b.resource_id_owned, base_payload=write_payload)
         )
         neg_body_b64 = (
             _build_graphql_body_b64(gql_detail, b.id_param, b.resource_id_nonexistent)
             if contract.protocol == "GRAPHQL"
-            else None
+            else _build_rest_body_b64(
+                b.id_param, b.resource_id_nonexistent, base_payload=write_payload
+            )
         )
 
         try:
@@ -1057,8 +1096,14 @@ class Supervisor:
         baseline: HostBaseline | None = None,
         verifier_config: VerifierConfig | None = None,
         scheme: str = "https",
+        write_payload: Mapping[str, Any] | None = None,
     ) -> tuple[FindingStatus, str]:
         """受控执行已获有效人工审批的 STATE_MUTATING 假设。"""
+        if write_payload is not None:
+            if not isinstance(write_payload, Mapping) or not write_payload:
+                raise ValueError("write_payload must be a non-empty JSON object")
+            assert_no_credentials(json.dumps(dict(write_payload), ensure_ascii=False))
+
         approval = get_approved_ref(self.db_path, task_id, hypothesis_id)
         if approval is None:
             raise ValueError(f"hypothesis {hypothesis_id!r} has no active write approval")
@@ -1132,6 +1177,7 @@ class Supervisor:
             action_risk=ActionRisk.STATE_MUTATING,
             approval=approval,
             write_approved=True,
+            write_payload=write_payload,
         )
         self._record_triage_event(
             task_id=task_id,

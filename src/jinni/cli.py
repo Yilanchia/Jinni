@@ -207,6 +207,47 @@ def _cmd_import_js(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_import_source(args: argparse.Namespace) -> int:
+    from jinni.packs.source_audit import (
+        extract_source_route_hints,
+        source_hints_to_ekg_batch,
+    )
+
+    db, blobs = _paths(args.data_dir)
+    scope = _load_task_scope(db, args.task_id)
+    hints = extract_source_route_hints(args.source_dir)
+    batch = source_hints_to_ekg_batch(hints, host=args.host, scope=scope)
+    payload = batch.model_dump_json().encode("utf-8")
+    clock = SystemClock()
+    idgen = UlidIdGen(clock)
+    artifact = Artifact(
+        artifact_id=idgen.new_id("art"),
+        kind=ArtifactKind.SOURCE,
+        trust=Trust.TRUSTED_LOCAL,
+        sha256=Cas(blobs).put(payload),
+        size_bytes=len(payload),
+        media_type="application/json",
+        sanitized=True,
+    )
+    with Writer(db) as writer:
+        aid = register_artifact(writer, clock, task_id=args.task_id, artifact=artifact)
+        sid, delta = EkgStore(writer, clock, idgen).ingest(
+            args.task_id, "SOURCE_AUDIT", batch, source_artifact_id=aid
+        )
+    print(
+        json.dumps(
+            {
+                "snapshot_id": sid,
+                "artifact_id": aid,
+                "routes_extracted": len(hints),
+                "missing_auth_hints": sum(1 for h in hints if h.missing_auth_hint),
+                "delta_empty": delta.is_empty,
+            }
+        )
+    )
+    return EXIT_OK
+
+
 def _cmd_approve(args: argparse.Namespace) -> int:
     from jinni.kernel.approvals import grant_write_approval
 
@@ -538,6 +579,12 @@ def _cmd_verify_write(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.data_dir != _default_data_dir() or Path(args.data_dir) != cfg.data_dir:
         cfg = replace(cfg, data_dir=Path(args.data_dir))
+    write_payload: dict[str, Any] | None = None
+    if getattr(args, "payload_json", None) is not None:
+        parsed_payload = json.loads(args.payload_json)
+        if not isinstance(parsed_payload, dict) or not parsed_payload:
+            raise ValueError("--payload-json must decode to a non-empty JSON object")
+        write_payload = parsed_payload
     result = run_approved_write_trial(
         cfg,
         args.task_id,
@@ -546,6 +593,7 @@ def _cmd_verify_write(args: argparse.Namespace) -> int:
         thresholds_path=args.thresholds,
         llm_mode=args.llm_mode,
         scheme=args.scheme,
+        write_payload=write_payload,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return EXIT_UNKNOWN_FOUND if result.get("status") == FindingStatus.UNKNOWN.value else EXIT_OK
@@ -776,6 +824,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_js.add_argument("--data-dir", default=default_dir)
     p_js.set_defaults(func=_cmd_import_js)
 
+    p_isrc = imp_sub.add_parser("source")
+    p_isrc.add_argument("task_id")
+    p_isrc.add_argument("source_dir")
+    p_isrc.add_argument("--host", required=True)
+    p_isrc.add_argument("--data-dir", default=default_dir)
+    p_isrc.set_defaults(func=_cmd_import_source)
+
     p_approve = sub.add_parser("approve")
     p_approve.add_argument("task_id")
     p_approve.add_argument("hypothesis_id")
@@ -792,6 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vw.add_argument("--thresholds", default="eval/thresholds.toml")
     p_vw.add_argument("--llm-mode", choices=("fake", "live"), default="live")
     p_vw.add_argument("--scheme", choices=("https", "http"), default="https")
+    p_vw.add_argument("--payload-json", default=None, help="safe JSON object for body writes")
     p_vw.add_argument("--data-dir", default=default_dir)
     p_vw.set_defaults(func=_cmd_verify_write)
 

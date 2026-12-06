@@ -45,6 +45,7 @@ from jinni.llm.router import FakeLLMProvider, LLMResponse, TieredLLMRouter
 from jinni.packs.webapi.fingerprint import BaselineSample, build_host_baseline
 from jinni.packs.webapi.principals import PrincipalEntry, PrincipalsConfig
 from jinni.packs.webapi.verifier import verify_contract
+from jinni.report.render import CredentialLeakError
 from jinni.web.demo import seed_demo
 
 
@@ -677,3 +678,200 @@ def test_gateway_ledger_approval_verifier_rejects_invalid_and_revoked(tmp_ledger
         assert rcp.outcome is Outcome.BLOCKED_BY_POLICY
         assert rcp.block_reason is PolicyBlock.WRITE_NOT_APPROVED
     assert engine.upstream_call_count == 0
+
+
+def test_approved_post_body_id_and_write_payload_via_gateway(tmp_ledger: TmpLedger):
+    task_id = tmp_ledger.add_task()
+    tmp_ledger.add_budget(task_id, BudgetLevel.TASK, task_id, steps=50, http=20)
+    ekg = EkgStore(tmp_ledger.writer, tmp_ledger.clock, tmp_ledger.idgen)
+    ep_key = "POST api.example.com /api/orders/update"
+    param_key = f"{ep_key}::body:order_id"
+    _, delta = ekg.ingest(
+        task_id,
+        source_kind="OPENAPI",
+        batch=EkgIngestBatch(
+            nodes=(
+                EkgNodeSpec(
+                    type="Endpoint",
+                    canonical_key=ep_key,
+                    attrs={
+                        "method": "POST",
+                        "host": "api.example.com",
+                        "path_template": "/api/orders/update",
+                        "protocol": "REST",
+                        "status_codes": [200],
+                        "response_field_pointers": ["/data/receiver_phone"],
+                    },
+                    trust=Trust.TRUSTED_LOCAL,
+                ),
+                EkgNodeSpec(
+                    type="Parameter",
+                    canonical_key=param_key,
+                    attrs={
+                        "where": "body",
+                        "name": "order_id",
+                        "param_kind": "object_id",
+                        "sample_values": ["101"],
+                        "sources": ["OPENAPI"],
+                    },
+                    trust=Trust.TRUSTED_LOCAL,
+                ),
+                EkgNodeSpec(
+                    type="Principal",
+                    canonical_key="user_a",
+                    attrs={"role": "member"},
+                    trust=Trust.TRUSTED_LOCAL,
+                ),
+            ),
+            edges=(
+                EkgEdgeSpec(
+                    src_type="Endpoint",
+                    src_key=ep_key,
+                    dst_type="Parameter",
+                    dst_key=param_key,
+                    rel="HAS_PARAM",
+                ),
+                EkgEdgeSpec(
+                    src_type="Principal",
+                    src_key="user_a",
+                    dst_type="Endpoint",
+                    dst_key=ep_key,
+                    rel="OBSERVED_AS",
+                ),
+            ),
+        ),
+    )
+    ep_id = str(next(i["node_id"] for i in delta.added if i.get("type") == "Endpoint"))
+    principals = PrincipalsConfig(
+        principals=(
+            PrincipalEntry(principal="user_a", role="member", credential_ref="v:a"),
+            PrincipalEntry(principal="user_b", role="member", credential_ref="v:b"),
+        ),
+        shared_tenancy="NO",
+    )
+    fake = FakeLLMProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "proposals": [
+                            {
+                                "endpoint_node_id": ep_id,
+                                "endpoint_key": ep_key,
+                                "vuln_class": "BOLA",
+                                "priority": "HIGH",
+                                "rationale": "POST body order_id update",
+                            }
+                        ]
+                    }
+                )
+            ),
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "vuln_class": "BOLA",
+                        "other_principal": "user_b",
+                        "sensitive_fields": ["/data/receiver_phone"],
+                        "graphql_field_path": [],
+                    }
+                )
+            ),
+        ]
+    )
+    sup = Supervisor(
+        db_path=tmp_ledger.db_path,
+        writer=tmp_ledger.writer,
+        cas=tmp_ledger.cas,
+        clock=tmp_ledger.clock,
+        idgen=tmp_ledger.idgen,
+        router=TieredLLMRouter(fake),
+    )
+    vault = SessionVault()
+    vault.set_principal(
+        "user_a",
+        allowed_origins=["https://api.example.com:443"],
+        headers={"Authorization": "Bearer A"},
+    )
+    vault.set_principal(
+        "user_b",
+        allowed_origins=["https://api.example.com:443"],
+        headers={"Authorization": "Bearer B"},
+    )
+
+    seen_bodies: list[dict[str, object]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.headers.get("content-type") == "application/json"
+        body_obj = json.loads(request.read().decode("utf-8"))
+        seen_bodies.append(body_obj)
+        assert body_obj.get("note") == "jinni-probe"
+        hdrs = {"Content-Type": "application/json"}
+        if body_obj.get("order_id") == "99999999":
+            return httpx.Response(404, headers=hdrs, text='{"code":404,"error":"not found"}')
+        return httpx.Response(
+            200,
+            headers=hdrs,
+            text='{"code":0,"data":{"id":"101","receiver_phone":"13800138000"}}',
+        )
+
+    engine = GatewayEngine(
+        GatewayConfig(scope=GatewayScope(allowed_hosts=("api.example.com",), allowed_ports=(443,))),
+        cas=tmp_ledger.cas,
+        intent_verifier=LedgerIntentVerifier(tmp_ledger.db_path),
+        approval_verifier=LedgerApprovalVerifier(tmp_ledger.db_path),
+        vault=vault,
+        resolver=_PublicResolver(),
+        clock=FixedClock(1_700_000_000_000),
+        idgen=SeqIdGen(950),
+        transport_factory=lambda _ip: httpx.MockTransport(upstream),
+    )
+    baseline = build_host_baseline(
+        "https://api.example.com",
+        [BaselineSample(status_code=404, body='{"code":404,"error":"not found"}')] * 2,
+    )
+
+    with TestClient(create_gateway_app(engine)) as tc, HttpGatewayClient(
+        "http://gateway.local", transport=_AsgiTransport(tc), clock=tmp_ledger.clock
+    ) as client:
+        res = sup.run_delta(task_id, delta, egress=client, principals=principals, baseline=baseline)
+        hid = res.proposed_hypotheses[0]
+        assert res.verdicts[hid] is FindingStatus.INDETERMINATE
+        assert engine.upstream_call_count == 0
+
+        grant_write_approval(
+            tmp_ledger.db_path,
+            tmp_ledger.writer,
+            tmp_ledger.clock,
+            tmp_ledger.idgen,
+            task_id=task_id,
+            hypothesis_id=hid,
+            reason="Controlled POST body BOLA check",
+            approved_by="sec-lead",
+        )
+
+        # Credential inside write_payload must fail closed before any PTG/HTTP side effect
+        with pytest.raises(CredentialLeakError):
+            sup.run_approved_write_hypothesis(
+                task_id,
+                hid,
+                egress=client,
+                principals=principals,
+                baseline=baseline,
+                write_payload={"token": "Bearer TOPSECRETTOKEN12345"},
+            )
+        assert engine.upstream_call_count == 0
+
+        status, fid = sup.run_approved_write_hypothesis(
+            task_id,
+            hid,
+            egress=client,
+            principals=principals,
+            baseline=baseline,
+            write_payload={"note": "jinni-probe"},
+        )
+
+    assert status is FindingStatus.CONFIRMED
+    assert fid.startswith("fnd_")
+    assert engine.upstream_call_count == 3
+    assert [b["order_id"] for b in seen_bodies] == ["101", "99999999", "101"]

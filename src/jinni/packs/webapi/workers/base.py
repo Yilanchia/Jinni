@@ -92,10 +92,13 @@ class EndpointCandidate(ContractModel):
     graphql_query: str | None = None
     response_field_pointers: tuple[str, ...] = ()
     extracted_facts: ExtractedFacts | None = None
+    source_defined_at: str | None = None
+    source_missing_auth_hint: bool = False
+    source_auth_guards: tuple[str, ...] = ()
 
     def to_worker_prompt_dict(self) -> dict[str, Any]:
         """构造发往 WORKER 模型的安全投影字典：彻底剥离 graphql_query 与原始 sample_resource_id。"""
-        return {
+        out: dict[str, Any] = {
             "node_id": self.node_id,
             "method": self.method,
             "host": _sanitize_prompt_token(self.host, max_len=128),
@@ -128,6 +131,21 @@ class EndpointCandidate(ContractModel):
                 else None
             ),
         }
+        if (
+            self.source_defined_at is not None
+            or self.source_missing_auth_hint
+            or self.source_auth_guards
+        ):
+            out["source_defined_at"] = _sanitize_prompt_token(self.source_defined_at, max_len=128)
+            out["source_missing_auth_hint"] = self.source_missing_auth_hint
+            out["source_auth_guards"] = [
+                g
+                for g in (
+                    _sanitize_prompt_token(x, max_len=64) for x in self.source_auth_guards[:8]
+                )
+                if g is not None
+            ]
+        return out
 
 
 class TriageProposal(ContractModel):

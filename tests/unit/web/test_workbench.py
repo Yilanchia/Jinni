@@ -591,3 +591,182 @@ def test_write_approval_endpoint(workspace):
         assert client.post(url, json={"reason": ""}, headers=HEADERS).status_code == 400
         other = url.replace(tid, "missing")
         assert client.post(other, json=body, headers=HEADERS).status_code == 400
+
+
+def test_render_src_report_and_credential_blocking(workspace):
+    from jinni.contracts.finding import FindingRecord
+    from jinni.report.render import CredentialLeakError, render_src_report
+
+    root, tid = workspace
+    row = read_one(
+        root / "jinni.db",
+        "SELECT record_json FROM findings WHERE task_id=? AND status='CONFIRMED'",
+        (tid,),
+    )
+    rec = FindingRecord.model_validate_json(row[0])
+    md = render_src_report(rec, task_name="acme-src")
+    assert "## 1. 漏洞概览" in md
+    assert "curl -i -X " in md
+    assert "<REDACTED_TOKEN>" in md
+    assert "## 4. 四点差分证据链" in md
+    assert "## 7. 修复建议" in md
+
+    leaked = rec.model_copy(update={"reasoning_summary": "Bearer TOPSECRETTOKEN123456"})
+    with pytest.raises(CredentialLeakError):
+        render_src_report(leaked, task_name="acme-src")
+
+    canary_hit = rec.model_copy(update={"reasoning_summary": "contains my-secret-canary value"})
+    with pytest.raises(CredentialLeakError):
+        render_src_report(canary_hit, task_name="acme-src", canaries=("my-secret-canary",))
+
+
+def test_workbench_create_task_and_import_assets(tmp_path):
+    openapi_spec = json.dumps(
+        {
+            "openapi": "3.0.0",
+            "info": {"title": "Orders", "version": "1.0"},
+            "servers": [{"url": "https://api.example.com"}],
+            "paths": {
+                "/api/orders/{id}": {
+                    "get": {
+                        "parameters": [
+                            {
+                                "name": "id",
+                                "in": "path",
+                                "required": True,
+                                "schema": {"type": "string"},
+                            }
+                        ],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+    )
+    recon_jsonl = json.dumps({"url": "https://api.example.com/api/profile", "method": "GET"})
+    js_bundle = 'fetch("/api/hidden/admin_export");'
+
+    with client_for(tmp_path) as client:
+        # Guardrail check
+        assert (
+            client.post("/api/tasks", json={"name": "t", "allowed_hosts": ["api.example.com"]})
+            .status_code
+            == 403
+        )
+        assert client.post("/api/tasks", headers=HEADERS, json={"name": ""}).status_code == 400
+
+        created = client.post(
+            "/api/tasks",
+            headers=HEADERS,
+            json={"name": "prod-src", "allowed_hosts": ["api.example.com"]},
+        )
+        assert created.status_code == 200
+        tid = created.json()["task_id"]
+        assert tid.startswith("tsk_")
+        assert created.json()["allowed_hosts"] == ["api.example.com"]
+
+        # OpenAPI first import vs duplicate idempotency
+        r1 = client.post(
+            f"/api/tasks/{tid}/import?kind=openapi",
+            headers=HEADERS,
+            content=openapi_spec.encode("utf-8"),
+        )
+        assert r1.status_code == 200
+        assert r1.json()["delta_empty"] is False
+        r1_dup = client.post(
+            f"/api/tasks/{tid}/import?kind=openapi",
+            headers=HEADERS,
+            content=openapi_spec.encode("utf-8"),
+        )
+        assert r1_dup.status_code == 200
+        assert r1_dup.json()["delta_empty"] is True
+
+        # Recon JSONL import
+        r2 = client.post(
+            f"/api/tasks/{tid}/import?kind=recon",
+            headers=HEADERS,
+            content=recon_jsonl.encode("utf-8"),
+        )
+        assert r2.status_code == 200
+        assert r2.json()["delta_empty"] is False
+
+        # JS import requires origin
+        assert (
+            client.post(
+                f"/api/tasks/{tid}/import?kind=js",
+                headers=HEADERS,
+                content=js_bundle.encode("utf-8"),
+            ).status_code
+            == 400
+        )
+        r3 = client.post(
+            f"/api/tasks/{tid}/import?kind=js&origin=https://api.example.com",
+            headers=HEADERS,
+            content=js_bundle.encode("utf-8"),
+        )
+        assert r3.status_code == 200
+        assert r3.json()["delta_empty"] is False
+
+        # Non-existent task returns 404
+        assert (
+            client.post(
+                "/api/tasks/tsk_MISSING/import?kind=recon",
+                headers=HEADERS,
+                content=recon_jsonl.encode("utf-8"),
+            ).status_code
+            == 404
+        )
+
+
+def test_workbench_export_src_report_and_canary_blocking(workspace):
+    root, tid = workspace
+    with client_for(root) as client:
+        fid = client.get("/api/findings?status=CONFIRMED").json()["findings"][0]["finding_id"]
+
+        md_res = client.get(f"/api/tasks/{tid}/findings/{fid}/export?format=md")
+        assert md_res.status_code == 200
+        md_body = md_res.json()
+        assert md_body["filename"] == f"jinni-{fid}.md"
+        assert "curl -i -X " in md_body["content"]
+        assert "## 7. 修复建议" in md_body["content"]
+
+        json_res = client.get(f"/api/tasks/{tid}/findings/{fid}/export?format=json")
+        assert json_res.status_code == 200
+        parsed = json.loads(json_res.json()["content"])
+        assert parsed[0]["finding_id"] == fid
+
+        assert client.get(f"/api/tasks/{tid}/findings/{fid}/export?format=pdf").status_code == 400
+        assert client.get(f"/api/tasks/{tid}/findings/fnd_NONE/export?format=md").status_code == 404
+
+        script = client.get("/static/workbench.js").text
+        assert "/api/tasks" in script
+        assert "/export?format=" in script
+        forbidden_tokens = (
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+        )
+        for forbidden in forbidden_tokens:
+            assert forbidden not in script
+
+    # Canary leak in finding must block export with 500
+    secret = "super-secret-export-canary"
+    db = root / "jinni.db"
+    row = read_one(db, "SELECT record_json FROM findings WHERE finding_id=?", (fid,))
+    data = json.loads(row[0])
+    data["reasoning_summary"] = f"contains {secret}"
+    with Writer(db) as writer:
+        writer.run(
+            lambda c: c.execute(
+                "UPDATE findings SET record_json=? WHERE finding_id=?",
+                (json.dumps(data), fid),
+            )
+        )
+    with client_for(root, canaries=(secret,)) as client:
+        for fmt in ("md", "json"):
+            blocked = client.get(f"/api/tasks/{tid}/findings/{fid}/export?format={fmt}")
+            assert blocked.status_code == 500
+            assert secret not in blocked.text
+            assert "credential check" in blocked.json()["detail"]

@@ -220,6 +220,7 @@ def run_authorized_trial(
     thresholds_path: Path | str = Path("eval/thresholds.toml"),
     llm_mode: str = "live",
     scheme: str = "https",
+    write_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a fail-closed authorized trial against an existing task's latest delta."""
     if llm_mode not in ("fake", "live"):
@@ -338,6 +339,7 @@ def run_approved_write_trial(
     thresholds_path: Path | str = Path("eval/thresholds.toml"),
     llm_mode: str = "live",
     scheme: str = "https",
+    write_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a fail-closed human-approved STATE_MUTATING hypothesis verification."""
     if llm_mode not in ("fake", "live"):
@@ -405,6 +407,7 @@ def run_approved_write_trial(
             egress=rt.egress,
             principals=principals,
             scheme=scheme,
+            write_payload=write_payload,
         )
         return {
             "task_id": task_id,

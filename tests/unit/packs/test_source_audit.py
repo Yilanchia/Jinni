@@ -241,3 +241,280 @@ def test_symlink_escape_blocked_real_or_simulated(
         pack.slice_l1("app/orders.py")
     with pytest.raises(SymlinkEscapeError):
         pack.read_l2("app/orders.py", 1, 2)
+
+
+def test_extract_source_route_hints_python_and_js(tmp_path: Path) -> None:
+    import ast
+
+    from jinni.packs.source_audit import extract_source_route_hints, source_hints_to_ekg_batch
+    from jinni.packs.webapi.har import ScopeConfig
+
+    # Static guard: bridge.py must never import jinni.ledger
+    bridge_path = (
+        Path(__file__).resolve().parents[3]
+        / "src"
+        / "jinni"
+        / "packs"
+        / "source_audit"
+        / "bridge.py"
+    )
+    tree = ast.parse(bridge_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(not a.name.startswith("jinni.ledger") for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith("jinni.ledger")
+
+    repo = tmp_path / "src_repo"
+    (repo / "api").mkdir(parents=True)
+    (repo / "api" / "routes.py").write_text(
+        "\n".join(
+            [
+                "from fastapi import APIRouter, Depends",
+                "router = APIRouter()",
+                "",
+                "def require_auth(): return 'user_a'",
+                "",
+                "@router.get('/api/orders/{order_id}')",
+                "def get_order(order_id: int, user=Depends(require_auth)):",
+                "    return {'id': order_id, 'data': {'phone': '13800', 'status': 'ok'}}",
+                "",
+                "@router.get('/api/internal/invoices')",
+                "def export_invoices():",
+                "    return {'code': 0, 'data': {'tax_id': 'TAX-1', 'secret_note': 'priv'}}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (repo / "api" / "legacy.js").write_text(
+        "\n".join(
+            [
+                'app.get("/api/users/:userId", verifyToken, getUser);',
+                'router.post("/api/debug/dump", dumpState);',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    hints = extract_source_route_hints(repo)
+    by_ep = {(h.method, h.path_template): h for h in hints}
+
+    guarded = by_ep[("GET", "/api/orders/{id}")]
+    assert guarded.id_param_name == "order_id"
+    assert guarded.missing_auth_hint is False
+    assert any("require_auth" in g for g in guarded.auth_decorators)
+    assert guarded.sensitive_field_pointers == ("/data/phone",)
+
+    unguarded = by_ep[("GET", "/api/internal/invoices")]
+    assert unguarded.missing_auth_hint is True
+    assert unguarded.auth_decorators == ()
+    assert "/data/tax_id" in unguarded.sensitive_field_pointers
+    assert "/data/secret_note" in unguarded.sensitive_field_pointers
+
+    js_guarded = by_ep[("GET", "/api/users/{id}")]
+    assert js_guarded.id_param_name == "userId"
+    assert js_guarded.missing_auth_hint is False
+    assert "verifyToken" in js_guarded.auth_decorators
+
+    js_open = by_ep[("POST", "/api/debug/dump")]
+    assert js_open.missing_auth_hint is True
+
+    scope = ScopeConfig(allowed_hosts=("api.example.com",))
+    batch = source_hints_to_ekg_batch(hints, host="api.example.com", scope=scope)
+    assert all(n.trust is Trust.TRUSTED_LOCAL for n in batch.nodes)
+    assert any(e.rel == "DEFINED_IN" for e in batch.edges)
+    with pytest.raises(ValueError, match="ScopeConfig"):
+        source_hints_to_ekg_batch(hints, host="evil.invalid", scope=scope)
+
+
+def test_greybox_source_to_supervisor_confirmed_e2e(tmp_ledger, tmp_path: Path, capsys) -> None:
+    import json
+
+    from jinni import cli
+    from jinni.gateway.replay import ReplayEgress, ReplayStub
+    from jinni.graph.delta import GraphDelta
+    from jinni.kernel.supervisor import Supervisor
+    from jinni.ledger.budget import BudgetLevel
+    from jinni.ledger.reader import read_all, read_one
+    from jinni.llm.router import FakeLLMProvider, LLMResponse, TieredLLMRouter
+    from jinni.packs.webapi.fingerprint import BaselineSample, build_host_baseline
+    from jinni.packs.webapi.principals import PrincipalEntry, PrincipalsConfig
+
+    repo = tmp_path / "app_src"
+    (repo / "app").mkdir(parents=True)
+    (repo / "app" / "views.py").write_text(
+        "\n".join(
+            [
+                "from fastapi import APIRouter, Depends",
+                "router = APIRouter()",
+                "def auth_guard(): return 'u'",
+                "@router.get('/api/guarded/{item_id}')",
+                "def guarded(item_id: int, u=Depends(auth_guard)):",
+                "    return {'id': item_id}",
+                "@router.get('/api/internal/invoices')",
+                "def leak_invoices():",
+                "    return {'data': {'tax_id': 'TAX-999'}}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    task_id = tmp_ledger.add_task()
+    tmp_ledger.add_budget(task_id, BudgetLevel.TASK, task_id, steps=50, http=20)
+    tmp_ledger.writer.run(
+        lambda c: c.execute(
+            "UPDATE tasks SET scope_json=? WHERE task_id=?",
+            ('{"allowed_hosts":["api.example.com"],"excluded_hosts":[]}', task_id),
+        )
+    )
+
+    rc = cli.main(
+        [
+            "import",
+            "source",
+            task_id,
+            str(repo),
+            "--host",
+            "api.example.com",
+            "--data-dir",
+            str(tmp_ledger.root),
+        ]
+    )
+    assert rc == 0
+    first_out = json.loads(capsys.readouterr().out)
+    assert first_out["routes_extracted"] == 2
+    assert first_out["missing_auth_hints"] == 1
+    assert first_out["delta_empty"] is False
+
+    # Re-importing unchanged source must yield an empty GraphDelta
+    rc2 = cli.main(
+        [
+            "import",
+            "source",
+            task_id,
+            str(repo),
+            "--host",
+            "api.example.com",
+            "--data-dir",
+            str(tmp_ledger.root),
+        ]
+    )
+    assert rc2 == 0
+    second_out = json.loads(capsys.readouterr().out)
+    assert second_out["delta_empty"] is True
+
+    d_row = read_one(
+        tmp_ledger.db_path,
+        "SELECT delta_id, from_snapshot, to_snapshot, added_json, changed_json, removed_json "
+        "FROM graph_deltas WHERE task_id=? AND is_empty=0 ORDER BY rowid ASC LIMIT 1",
+        (task_id,),
+    )
+    assert d_row is not None
+
+    ep_node_id = str(
+        read_one(
+            tmp_ledger.db_path,
+            "SELECT node_id FROM ekg_nodes WHERE task_id=? AND canonical_key=?",
+            (task_id, "GET api.example.com /api/internal/invoices"),
+        )[0]
+    )
+
+    fake = FakeLLMProvider(
+        [
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "proposals": [
+                            {
+                                "endpoint_node_id": ep_node_id,
+                                "endpoint_key": "GET api.example.com /api/internal/invoices",
+                                "vuln_class": "UNAUTH",
+                                "priority": "HIGH",
+                                "rationale": "source_missing_auth_hint=true and sensitive tax_id",
+                            }
+                        ]
+                    }
+                )
+            ),
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "vuln_class": "UNAUTH",
+                        "other_principal": None,
+                        "sensitive_fields": ["/data/tax_id"],
+                    }
+                )
+            ),
+        ]
+    )
+    sup = Supervisor(
+        db_path=tmp_ledger.db_path,
+        writer=tmp_ledger.writer,
+        cas=tmp_ledger.cas,
+        clock=tmp_ledger.clock,
+        idgen=tmp_ledger.idgen,
+        router=TieredLLMRouter(fake),
+    )
+    delta = GraphDelta(
+        delta_id=str(d_row["delta_id"]),
+        task_id=task_id,
+        from_snapshot=d_row["from_snapshot"],
+        to_snapshot=str(d_row["to_snapshot"]),
+        added=tuple(json.loads(str(d_row["added_json"]))),
+        changed=tuple(json.loads(str(d_row["changed_json"]))),
+        removed=tuple(json.loads(str(d_row["removed_json"]))),
+        is_empty=False,
+    )
+    cands = {c.canonical_key: c for c in sup._load_delta_candidates(task_id, delta)}
+    leak_cand = cands["GET api.example.com /api/internal/invoices"]
+    assert leak_cand.source_missing_auth_hint is True
+    assert leak_cand.source_defined_at and leak_cand.source_defined_at.startswith("app/views.py:")
+    assert "/data/tax_id" in leak_cand.response_field_pointers
+    assert leak_cand.to_worker_prompt_dict()["source_missing_auth_hint"] is True
+
+    principals = PrincipalsConfig(
+        shared_tenancy="NO",
+        principals=(
+            PrincipalEntry(principal="user_a", credential_ref="v:a"),
+            PrincipalEntry(principal="user_b", credential_ref="v:b"),
+        ),
+    )
+    baseline = build_host_baseline(
+        "https://api.example.com",
+        [BaselineSample(status_code=404, body='{"error":"not found"}')] * 2,
+    )
+    body = json.dumps({"data": {"tax_id": "TAX-999"}})
+    egress = ReplayEgress(
+        tmp_ledger.cas,
+        SeqIdGen(600),
+        stubs=[
+            ReplayStub(
+                principal="user_a",
+                method="GET",
+                url="https://api.example.com/api/internal/invoices",
+                status_code=200,
+                body=body,
+            ),
+            ReplayStub(
+                principal="user_a",
+                method="GET",
+                url="https://api.example.com/__jinni_nonexistent_unauth_baseline",
+                status_code=404,
+                body='{"error":"not found"}',
+            ),
+            ReplayStub(
+                principal="anon",
+                method="GET",
+                url="https://api.example.com/api/internal/invoices",
+                status_code=200,
+                body=body,
+            ),
+        ],
+    )
+    res = sup.run_delta(task_id, delta, egress=egress, principals=principals, baseline=baseline)
+    assert list(res.verdicts.values()) == [FindingStatus.CONFIRMED]
+    f_rows = read_all(tmp_ledger.db_path, "SELECT 1 FROM findings WHERE task_id=?", (task_id,))
+    assert len(f_rows) == 1

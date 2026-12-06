@@ -1,10 +1,12 @@
 # Production deployment
 
-The two services publish only on host 127.0.0.1 (UI 8080, gateway 8787).
-Container listeners use 0.0.0.0 so Docker port forwarding works; the workbench
-still requires Host 127.0.0.1 and its same-origin X-Jinni-Action header.
-Open http://127.0.0.1:8080, not localhost. Do not expose either port through a
-public reverse proxy. The gateway API is a trusted local control interface.
+Only `jinni-ui` publishes host port `127.0.0.1:8080` (via `jinni-edge`);
+`egress-gateway` is attached strictly to `jinni-internal` (`internal: true`)
+and does not publish any host port. Container listeners use 0.0.0.0 so Docker
+port forwarding works; the workbench still requires Host 127.0.0.1 and its
+same-origin X-Jinni-Action header. Open http://127.0.0.1:8080, not localhost.
+Do not expose the UI port through a public reverse proxy. The gateway API
+is reachable only inside `jinni-internal` at `http://egress-gateway:8787`.
 
 Both services run as UID/GID 10001, with read-only root filesystems, dropped
 capabilities, no privilege escalation, and a bounded temporary filesystem.
@@ -40,15 +42,18 @@ docker compose -f docker-compose.prod.yml down
 
 ## Network boundary
 
-The shared network is internal: true. Docker provides no default external route.
+`egress-gateway` connects solely to `jinni-internal` (`internal: true`), so
+Docker provides no default external route and host ports cannot bypass isolation.
 The gateway startup isolation self-test is retained. Public targets, public
 webhooks and cloud LLM endpoints are therefore unreachable in this baseline.
-A deployment requiring them needs an operator-reviewed allowlisted route or
-relay reachable on the isolated network and compatible with startup checks.
-Do not add a general external network or disable the self-test to make it work.
-The CLI may also run on the trusted host with its own reviewed outbound policy.
-Container-to-container gateway_url is http://egress-gateway:8787; a host-side
-patrol uses http://127.0.0.1:8787. No automatic scheduler is installed.
+`jinni-ui` (without Vault access) joins both `jinni-internal` and `jinni-edge`
+only to bind host loopback `127.0.0.1:8080`.
+A deployment requiring external targets needs an operator-reviewed allowlisted
+route or relay reachable on the isolated network and compatible with startup checks.
+Do not add a general external network or disable the self-test on `egress-gateway`.
+Container-to-container `gateway_url` is `http://egress-gateway:8787` (run patrol
+against the containerized gateway with `docker compose -f docker-compose.prod.yml exec jinni-ui jinni patrol ...`).
+No automatic scheduler is installed.
 
 Reference: https://docs.docker.com/reference/compose-file/networks/
 

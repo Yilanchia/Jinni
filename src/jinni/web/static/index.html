@@ -53,6 +53,30 @@
     <main>
       <section id="overview" class="view">
         <div id="summary" class="kpi-strip"></div>
+        <div class="ops-grid">
+          <div class="ops-card">
+            <div class="ops-title">新建授权任务</div>
+            <div class="ops-row">
+              <input id="new-task-name" class="search-input" type="text" maxlength="200" placeholder="任务名称（如：acme-src-q4）" aria-label="任务名称">
+              <input id="new-task-hosts" class="search-input" type="text" placeholder="授权域名（逗号分隔，如 api.example.com）" aria-label="授权域名">
+              <button id="create-task-btn" class="btn primary" type="button">新建任务</button>
+            </div>
+          </div>
+          <div class="ops-card">
+            <div class="ops-title">增量资产导入（OpenAPI / Recon JSONL / JS Bundle）</div>
+            <div class="ops-row">
+              <select id="import-task-select" class="search-input" aria-label="目标任务"></select>
+              <select id="import-kind-select" class="search-input ops-select-sm" aria-label="导入类型">
+                <option value="openapi">OpenAPI</option>
+                <option value="recon">Recon JSONL</option>
+                <option value="js">JS Bundle</option>
+              </select>
+              <input id="import-origin-input" class="search-input" type="text" placeholder="JS 源站（仅 JS 必填，如 https://app.example.com）" aria-label="JS 源站">
+              <label class="btn" for="asset-file">选择文件并导入</label>
+              <input id="asset-file" type="file" accept=".json,.yaml,.yml,.jsonl,.js" hidden>
+            </div>
+          </div>
+        </div>
         <div class="section-head">
           <h2>任务与三级预算</h2>
           <span class="mono-meta">steps / tokens / http_requests</span>

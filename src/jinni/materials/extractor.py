@@ -31,7 +31,6 @@ from jinni.contracts.llm import (
     StructuredLLMRouter,
 )
 from jinni.ledger.cas import Cas
-from jinni.materials.read_l2 import _extract_part_bytes
 
 # 严禁出现在模型输出顶层或任意提取键中的控制流劫持字段
 FORBIDDEN_CONTROL_KEYS: frozenset[str] = frozenset(
@@ -198,6 +197,8 @@ def _parse_and_project(
                 )
             bounds = part_bounds_cache.get(sp.part)
             if bounds is None:
+                from jinni.materials.read_l2 import _extract_part_bytes
+
                 part_bytes = _extract_part_bytes(raw_bytes, sp.part)
                 part_text = part_bytes.decode("utf-8", errors="replace")
                 part_lines = max(1, len(part_text.splitlines(keepends=True)))
