@@ -682,6 +682,28 @@ def _cmd_web(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _open_browser_when_ready(url: str) -> None:
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    import webbrowser
+
+    def open_when_ready() -> None:
+        for _ in range(100):
+            try:
+                # Ignore proxy environment variables for the loopback readiness probe.
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(url, timeout=0.3) as response:
+                    if response.status == 200:
+                        webbrowser.open(url)
+                        return
+            except (OSError, urllib.error.URLError):
+                time.sleep(0.1)
+
+    threading.Thread(target=open_when_ready, daemon=True).start()
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     from jinni.web.demo import seed_demo
     from jinni.web.workbench import create_app
@@ -697,26 +719,48 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     app = create_app(args.data_dir)
     url = f"http://127.0.0.1:{args.port}"
     if not args.no_browser:
-        import threading
-        import time
-        import urllib.error
-        import urllib.request
-        import webbrowser
-
-        def open_when_ready() -> None:
-            for _ in range(100):
-                try:
-                    # Ignore proxy environment variables for the loopback readiness probe.
-                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                    with opener.open(url, timeout=0.3) as response:
-                        if response.status == 200:
-                            webbrowser.open(url)
-                            return
-                except (OSError, urllib.error.URLError):
-                    time.sleep(0.1)
-
-        threading.Thread(target=open_when_ready, daemon=True).start()
+        _open_browser_when_ready(url)
     print(f"Jinni workbench: {url}")
+    _serve_asgi(app, host=args.host, port=args.port)
+    return EXIT_OK
+
+
+def _cmd_start(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
+    from jinni.common.config import RuntimeConfig, load_config
+    from jinni.web.demo import seed_demo
+    from jinni.web.workbench import create_app
+
+    if args.host != "127.0.0.1":
+        raise ValueError("start only supports --host 127.0.0.1")
+    if not 1 <= args.port <= 65535:
+        raise ValueError("port must be between 1 and 65535")
+
+    cfg_path = Path(args.config)
+    cfg = load_config(cfg_path) if cfg_path.is_file() else RuntimeConfig()
+    if args.data_dir is not None:
+        cfg = replace(cfg, data_dir=Path(args.data_dir))
+    data_dir = cfg.data_dir.resolve()
+    db_path, _ = _paths(data_dir)
+    init_db(db_path)
+    if args.demo or read_one(db_path, "SELECT 1 FROM tasks LIMIT 1") is None:
+        seed_demo(data_dir)
+
+    vault_dir = data_dir.parent / "vault"
+    app = create_app(
+        data_dir,
+        runtime_config=cfg,
+        vault_paths=(vault_dir / "sessions.json", vault_dir / "key"),
+    )
+    url = f"http://127.0.0.1:{args.port}"
+    if not args.no_browser:
+        _open_browser_when_ready(url)
+    llm_ready = cfg.llm.mode == "openai_compatible" and bool(cfg.llm.worker.api_key)
+    print(
+        f"Jinni 工作台已启动: {url} (llm_mode={cfg.llm.mode}, "
+        f"model={cfg.llm.worker.model}, llm_ready={llm_ready})"
+    )
     _serve_asgi(app, host=args.host, port=args.port)
     return EXIT_OK
 
@@ -1018,6 +1062,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--demo", action="store_true", help="load built-in offline demo (idempotent)")
     p_ui.add_argument("--no-browser", action="store_true", help="do not open a browser")
     p_ui.set_defaults(func=_cmd_ui)
+
+    p_start = sub.add_parser(
+        "start",
+        help="one-click local launcher (auto config, chat copilot, wizard & vault)",
+    )
+    p_start.add_argument("--config", default="jinni.toml")
+    p_start.add_argument("--host", choices=("127.0.0.1",), default="127.0.0.1")
+    p_start.add_argument("--port", type=int, default=8080)
+    p_start.add_argument("--data-dir", default=None)
+    p_start.add_argument("--demo", action="store_true", help="seed built-in offline demo")
+    p_start.add_argument("--no-browser", action="store_true", help="do not open a browser")
+    p_start.set_defaults(func=_cmd_start)
 
     p_gw = sub.add_parser("gateway")
     gw_sub = p_gw.add_subparsers(dest="gw_cmd", required=True)

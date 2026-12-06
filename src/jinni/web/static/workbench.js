@@ -8,6 +8,8 @@ let activeView = "overview";
 let records = [];
 let previousFocus = null;
 let sliceRequest = 0;
+let runtimeStatus = { mode: "isolated", llm_ready: false, vault_enabled: false, vault_principals: [] };
+let chatTurns = [];
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -499,18 +501,255 @@ function renderEval(data) {
 }
 
 async function refresh() {
-  const [overview, findings, inbox, evaluation] = await Promise.all([
+  const [overview, findings, inbox, evaluation, status] = await Promise.all([
     api("/api/overview"),
     api("/api/findings"),
     api("/api/inbox"),
     api("/api/eval"),
+    api("/api/status").catch(() => ({
+      mode: "isolated",
+      llm_ready: false,
+      vault_enabled: false,
+      vault_principals: [],
+    })),
   ]);
+  runtimeStatus = status;
   records = findings.findings;
   renderOverview(overview);
   renderFindings();
   renderInbox(inbox);
   renderEval(evaluation);
   updateCounts(overview, inbox, evaluation);
+  renderRuntimeAndSelectors(overview);
+  await loadChatHistory();
+}
+
+function renderRuntimeAndSelectors(overview) {
+  const badgeNode = $("runtime-badge");
+  const modePill = $("chat-mode-pill");
+  if (runtimeStatus.mode === "local_live") {
+    if (badgeNode) badgeNode.textContent = `127.0.0.1 · ${runtimeStatus.llm_model || "在线模型"}`;
+    if (modePill) modePill.textContent = `在线智能体 (${runtimeStatus.llm_model || "LLM"})`;
+  } else if (runtimeStatus.mode === "local_offline") {
+    if (badgeNode) badgeNode.textContent = "127.0.0.1 · 离线副驾驶";
+    if (modePill) modePill.textContent = "离线副驾驶 (0 额度)";
+  } else {
+    if (badgeNode) badgeNode.textContent = "127.0.0.1 · 隔离账本";
+    if (modePill) modePill.textContent = "隔离模式 · 离线副驾驶";
+  }
+
+  const vaultState = $("wiz-vault-state");
+  const vaultHint = $("wiz-vault-hint");
+  const vaultPrincipals = $("wiz-vault-principals");
+  const vaultBtn = $("wiz-save-vault");
+  if (vaultState && vaultHint && vaultPrincipals && vaultBtn) {
+    if (runtimeStatus.vault_enabled) {
+      vaultState.textContent = "本地 Vault 已就绪";
+      vaultBtn.disabled = false;
+      const list = runtimeStatus.vault_principals || [];
+      vaultPrincipals.textContent = "已登记主体：" + (list.length ? list.join(", ") : "暂无");
+    } else {
+      vaultState.textContent = "隔离模式只读";
+      vaultBtn.disabled = true;
+      vaultHint.textContent =
+        "当前以隔离/只读容器模式运行，工作台不挂载 Vault；请使用本地 `jinni start` 或命令行 `jinni vault set` 配置凭据。";
+      vaultPrincipals.textContent = "已登记主体：隔离模式不可见";
+    }
+  }
+
+  const syncTaskSelect = (selectEl) => {
+    if (!selectEl) return;
+    const prev = selectEl.value;
+    selectEl.replaceChildren();
+    if (!overview.tasks.length) {
+      const opt = el("option", "暂无任务");
+      opt.value = "";
+      selectEl.append(opt);
+      return;
+    }
+    for (const t of overview.tasks) {
+      const opt = el("option", `${t.name} (${t.task_id})`);
+      opt.value = t.task_id;
+      selectEl.append(opt);
+    }
+    if (prev && overview.tasks.some((t) => t.task_id === prev)) {
+      selectEl.value = prev;
+    } else {
+      selectEl.value = overview.tasks[0].task_id;
+    }
+  };
+  syncTaskSelect($("chat-task-select"));
+  syncTaskSelect($("wiz-task-select"));
+
+  const fSelect = $("chat-finding-select");
+  if (fSelect) {
+    const prevF = fSelect.value;
+    const activeTid = $("chat-task-select") ? $("chat-task-select").value : "";
+    fSelect.replaceChildren();
+    const noneOpt = el("option", "（不绑定单条结论，聊全局）");
+    noneOpt.value = "";
+    fSelect.append(noneOpt);
+    const filtered = activeTid ? records.filter((r) => r.task_id === activeTid) : records;
+    for (const r of filtered) {
+      const opt = el("option", `[${r.status}] ${r.title}`);
+      opt.value = r.finding_id;
+      fSelect.append(opt);
+    }
+    if (prevF && filtered.some((r) => r.finding_id === prevF)) {
+      fSelect.value = prevF;
+    }
+  }
+}
+
+async function loadChatHistory() {
+  const container = $("chat-messages");
+  if (!container) return;
+  const tid = $("chat-task-select") ? $("chat-task-select").value : "";
+  const url = tid ? `/api/chat/history?task_id=${encodeURIComponent(tid)}` : "/api/chat/history";
+  try {
+    const res = await api(url);
+    chatTurns = res.turns || [];
+  } catch {
+    chatTurns = [];
+  }
+  renderChatMessages();
+}
+
+function executeChatAction(btn, act) {
+  const params = act.params || {};
+  if (act.type === "switch_view" && params.view) {
+    switchView(params.view);
+    return;
+  }
+  if (act.type === "run_range") {
+    action(btn, () => api("/api/range-run", "POST"), (res) => {
+      switchView("findings");
+      notice(`本地 7 场景靶场完成 (${res.task_id})`);
+    });
+    return;
+  }
+  if (act.type === "run_eval") {
+    action(btn, async () => renderEval(await api("/api/eval", "POST")), () => {
+      switchView("evaluation");
+      notice("黄金集门禁评测完成");
+    });
+    return;
+  }
+  if (act.type === "resume_task" && params.task_id) {
+    action(
+      btn,
+      () => api(`/api/tasks/${encodeURIComponent(params.task_id)}/resume`, "POST", "{}"),
+      (res) => {
+        if (res.status === "cli_required") {
+          notice(`隔离模式下请运行: ${res.command}`);
+        } else {
+          notice(`任务 ${params.task_id} 续跑完成`);
+        }
+      }
+    );
+    return;
+  }
+  if (act.type === "export_finding" && params.task_id && params.finding_id) {
+    downloadFindingExport(btn, params.task_id, params.finding_id, params.format || "md");
+    return;
+  }
+  if (act.type === "create_task" && params.name && Array.isArray(params.allowed_hosts)) {
+    action(
+      btn,
+      () =>
+        api(
+          "/api/tasks",
+          "POST",
+          JSON.stringify({ name: params.name, allowed_hosts: params.allowed_hosts })
+        ),
+      (res) => {
+        notice(`已创建授权任务 ${res.name} (${res.task_id})`);
+      }
+    );
+  }
+}
+
+function renderChatMessages() {
+  const container = $("chat-messages");
+  if (!container) return;
+  container.replaceChildren();
+  if (!chatTurns.length) {
+    const welcome = el("div", null, "chat-bubble assistant");
+    welcome.append(
+      el("div", "Jinni 研究副驾驶", "chat-role"),
+      el(
+        "p",
+        "你好！我会基于当前脱敏后的任务账本、结论状态和证据摘要陪你一起分析，也可以直接给出可点击的工作台快捷按钮。点击上方快捷提问或输入问题开始吧。",
+        "chat-text"
+      )
+    );
+    container.append(welcome);
+    return;
+  }
+  for (const turn of chatTurns) {
+    if (turn.user_message) {
+      const u = el("div", null, "chat-bubble user");
+      u.append(el("div", "你", "chat-role"), el("p", turn.user_message, "chat-text"));
+      container.append(u);
+    }
+    if (turn.reply) {
+      const a = el("div", null, "chat-bubble assistant");
+      const modeTag =
+        turn.mode === "live"
+          ? "在线智能体"
+          : turn.mode === "offline_fallback"
+            ? "离线降级"
+            : "离线副驾驶";
+      a.append(el("div", `Jinni · ${modeTag}`, "chat-role"), el("p", turn.reply, "chat-text"));
+      const actionsList = turn.suggested_actions || [];
+      if (actionsList.length) {
+        const bar = el("div", null, "chat-actions");
+        for (const act of actionsList) {
+          const btn = el("button", act.label, "btn btn-sm");
+          btn.type = "button";
+          btn.addEventListener("click", () => executeChatAction(btn, act));
+          bar.append(btn);
+        }
+        a.append(bar);
+      }
+      container.append(a);
+    }
+  }
+  container.scrollTop = container.scrollHeight;
+}
+
+async function sendChatMessage(rawText) {
+  const input = $("chat-input");
+  const sendBtn = $("chat-send");
+  const text = (rawText !== undefined ? rawText : input.value || "").trim();
+  if (!text) return;
+  const tid = $("chat-task-select") ? $("chat-task-select").value || null : null;
+  const fid = $("chat-finding-select") ? $("chat-finding-select").value || null : null;
+
+  sendBtn.disabled = true;
+  if (rawText === undefined) input.value = "";
+  chatTurns.push({ user_message: text, reply: "正在思考…", suggested_actions: [], mode: "pending" });
+  renderChatMessages();
+  try {
+    const res = await api(
+      "/api/chat",
+      "POST",
+      JSON.stringify({ message: text, task_id: tid, finding_id: fid })
+    );
+    chatTurns[chatTurns.length - 1] = {
+      user_message: text,
+      reply: res.reply,
+      suggested_actions: res.suggested_actions || [],
+      mode: res.mode || "offline",
+    };
+    renderChatMessages();
+  } catch (e) {
+    chatTurns.pop();
+    renderChatMessages();
+    notice(e.message, true);
+  } finally {
+    sendBtn.disabled = false;
+  }
 }
 
 async function openSlice(taskId, locator) {
@@ -700,5 +939,181 @@ $("asset-file").addEventListener("change", async () => {
   );
   $("asset-file").value = "";
 });
+
+if ($("chat-send")) {
+  $("chat-send").addEventListener("click", () => sendChatMessage());
+}
+if ($("chat-input")) {
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendChatMessage();
+    }
+  });
+}
+if ($("chat-quick-chips")) {
+  $("chat-quick-chips").querySelectorAll("button[data-prompt]").forEach((btn) => {
+    btn.addEventListener("click", () => sendChatMessage(btn.dataset.prompt || ""));
+  });
+}
+if ($("chat-task-select")) {
+  $("chat-task-select").addEventListener("change", () => {
+    loadChatHistory();
+  });
+}
+
+if ($("wiz-create-task")) {
+  $("wiz-create-task").addEventListener("click", () =>
+    action(
+      $("wiz-create-task"),
+      async () => {
+        const name = ($("wiz-task-name").value || "").trim();
+        const hosts = ($("wiz-task-hosts").value || "")
+          .split(",")
+          .map((h) => h.trim())
+          .filter(Boolean);
+        if (!name || !hosts.length) throw new Error("请填写任务名称和至少一个授权域名");
+        return api("/api/tasks", "POST", JSON.stringify({ name, allowed_hosts: hosts }));
+      },
+      (res) => {
+        if ($("wiz-task-select")) $("wiz-task-select").value = res.task_id;
+        if ($("chat-task-select")) $("chat-task-select").value = res.task_id;
+        if ($("import-task-select")) $("import-task-select").value = res.task_id;
+        notice(`已创建授权任务 ${res.name} (${res.task_id})`);
+      }
+    )
+  );
+}
+if ($("wiz-save-principals")) {
+  $("wiz-save-principals").addEventListener("click", () =>
+    action(
+      $("wiz-save-principals"),
+      async () => {
+        const tid = ($("wiz-task-select").value || "").trim();
+        const shared = $("wiz-shared-tenancy").value;
+        const list = ($("wiz-principals").value || "")
+          .split(",")
+          .map((p) => p.trim())
+          .filter(Boolean)
+          .map((principal) => ({ principal, role: "member" }));
+        if (!tid) throw new Error("请先选择或创建任务");
+        if (!list.length) throw new Error("请至少填写一个测试主体");
+        return api(
+          `/api/tasks/${encodeURIComponent(tid)}/principals`,
+          "POST",
+          JSON.stringify({ shared_tenancy: shared, principals: list })
+        );
+      },
+      (res) => notice(`已保存角色矩阵: ${res.principals.join(", ")} (shared=${res.shared_tenancy})`)
+    )
+  );
+}
+if ($("wiz-save-auth")) {
+  $("wiz-save-auth").addEventListener("click", () =>
+    action(
+      $("wiz-save-auth"),
+      async () => {
+        const tid = ($("wiz-task-select").value || "").trim();
+        const programName = ($("wiz-auth-program").value || "").trim();
+        const authorizedBy = ($("wiz-auth-by").value || "").trim();
+        const validDays = Number($("wiz-auth-days").value || 7);
+        const maxRps = Number($("wiz-auth-rps").value || 3.0);
+        if (!tid) throw new Error("请先选择或创建任务");
+        if (!programName || !authorizedBy) throw new Error("请填写 SRC 项目名与授权人");
+        return api(
+          `/api/tasks/${encodeURIComponent(tid)}/authorize`,
+          "POST",
+          JSON.stringify({
+            program_name: programName,
+            authorized_by: authorizedBy,
+            valid_days: validDays,
+            max_rps: maxRps,
+          })
+        );
+      },
+      (res) => notice(`已生成授权凭据档 (有效期至 ${res.valid_until}, max_rps=${res.max_rps})`)
+    )
+  );
+}
+if ($("wiz-save-vault")) {
+  $("wiz-save-vault").addEventListener("click", async () => {
+    const valEl = $("wiz-vault-value");
+    await action(
+      $("wiz-save-vault"),
+      async () => {
+        const principal = ($("wiz-vault-principal").value || "").trim();
+        const origin = ($("wiz-vault-origin").value || "").trim();
+        const headerName = ($("wiz-vault-header").value || "").trim();
+        const headerValue = valEl ? valEl.value : "";
+        if (!principal || !origin || !headerName || !headerValue.trim()) {
+          throw new Error("请完整填写主体、源站 Origin、请求头名与凭据明文");
+        }
+        try {
+          return await api(
+            "/api/vault/credentials",
+            "POST",
+            JSON.stringify({
+              principal,
+              origin,
+              header_name: headerName,
+              header_value: headerValue,
+            })
+          );
+        } finally {
+          if (valEl) valEl.value = "";
+        }
+      },
+      (res) => notice(`主体 ${res.principal} 凭据已加密写入 SessionVault`)
+    );
+  });
+}
+if ($("wiz-import-source")) {
+  $("wiz-import-source").addEventListener("click", () =>
+    action(
+      $("wiz-import-source"),
+      async () => {
+        const tid = ($("wiz-task-select").value || "").trim();
+        const sourceDir = ($("wiz-source-dir").value || "").trim();
+        const host = ($("wiz-source-host").value || "").trim();
+        if (!tid) throw new Error("请先选择或创建任务");
+        if (!sourceDir || !host) throw new Error("请填写源码目录与绑定 Host");
+        return api(
+          `/api/tasks/${encodeURIComponent(tid)}/import-source`,
+          "POST",
+          JSON.stringify({ source_dir: sourceDir, host })
+        );
+      },
+      (res) => notice(`源码线索导入完成：提取 ${res.routes_extracted} 条路由`)
+    )
+  );
+}
+if ($("wiz-jump-overview")) {
+  $("wiz-jump-overview").addEventListener("click", () => switchView("overview"));
+}
+if ($("wiz-jump-eval")) {
+  $("wiz-jump-eval").addEventListener("click", () => switchView("evaluation"));
+}
+if ($("wiz-run-eval")) {
+  $("wiz-run-eval").addEventListener("click", () =>
+    action($("wiz-run-eval"), async () => renderEval(await api("/api/eval", "POST")), () => {
+      switchView("evaluation");
+      notice("黄金集门禁自检完成");
+    })
+  );
+}
+if ($("wiz-run-range")) {
+  $("wiz-run-range").addEventListener("click", () =>
+    action($("wiz-run-range"), () => api("/api/range-run", "POST"), (res) => {
+      switchView("findings");
+      notice(`本地 7 场景靶场完成 (${res.task_id})`);
+    })
+  );
+}
+if ($("wiz-open-findings")) {
+  $("wiz-open-findings").addEventListener("click", () => switchView("findings"));
+}
+if ($("wiz-open-chat")) {
+  $("wiz-open-chat").addEventListener("click", () => switchView("chat"));
+}
 
 refresh().catch((e) => notice(e.message, true));

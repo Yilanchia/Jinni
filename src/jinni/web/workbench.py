@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+import re
 import tempfile
 import threading
 from collections.abc import Callable, Iterable
@@ -15,6 +17,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from jinni.common.clock import SystemClock
+from jinni.common.config import RuntimeConfig
 from jinni.common.errors import JinniError
 from jinni.common.idgen import UlidIdGen
 from jinni.contracts.artifact import MAX_SPAN_LINES, Artifact, SpanRef
@@ -22,6 +25,7 @@ from jinni.contracts.enums import ArtifactKind, Trust
 from jinni.contracts.finding import FindingRecord
 from jinni.contracts.ledger import BudgetLimits
 from jinni.eval.harness import run_eval
+from jinni.gateway.vault import SessionVault
 from jinni.graph.ekg import EkgStore
 from jinni.kernel.orchestrator import register_artifact
 from jinni.kernel.resolution import UNRESOLVED_INTENT, resolve_finding
@@ -33,9 +37,12 @@ from jinni.ledger.db import init_db
 from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
 from jinni.materials.read_l2 import read_locator
+from jinni.packs.source_audit import extract_source_route_hints, source_hints_to_ekg_batch
+from jinni.packs.webapi.authorization import require_authorized_scope
 from jinni.packs.webapi.har import ScopeConfig
 from jinni.packs.webapi.js_extract import parse_js_file
 from jinni.packs.webapi.openapi import parse_openapi_text
+from jinni.packs.webapi.principals import PrincipalEntry, PrincipalsConfig
 from jinni.packs.webapi.recon import parse_recon_file
 from jinni.report.render import (
     CredentialLeakError,
@@ -43,6 +50,7 @@ from jinni.report.render import (
     render_json,
     render_src_report,
 )
+from jinni.web.chat import handle_chat_turn
 from jinni.web.demo import import_har, seed_demo
 
 STATIC = Path(__file__).with_name("static")
@@ -61,19 +69,35 @@ def create_app(
     golden_dir: Path | str | None = None,
     thresholds_path: Path | str | None = None,
     resume_runner: Callable[[str, str | None], dict[str, Any]] | None = None,
+    runtime_config: RuntimeConfig | None = None,
+    vault_paths: tuple[Path | str, Path | str] | None = None,
+    chat_provider: Any = None,
 ) -> FastAPI:
     root = Path(data_dir)
     db = root / "jinni.db"
     init_db(db)
     cas = Cas(root / "blobs")
-    secrets = tuple(canaries)
+    runtime_secrets = list(canaries)
+    if runtime_config is not None:
+        for k in (runtime_config.llm.extractor.api_key, runtime_config.llm.worker.api_key):
+            if k:
+                runtime_secrets.append(k)
+    secrets = tuple(dict.fromkeys(s for s in runtime_secrets if s))
+    runtime_canaries: list[str] = []
     actions = threading.Lock()
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     latest_eval: dict[str, Any] | None = None
+    chat_history: list[dict[str, Any]] = []
+
+    def all_canaries() -> tuple[str, ...]:
+        if not runtime_canaries:
+            return secrets
+        return tuple(dict.fromkeys([*secrets, *runtime_canaries]))
 
     def scan(value: Any) -> None:
+        active_secrets = all_canaries()
         if isinstance(value, str):
-            assert_no_credentials(value, canaries=secrets)
+            assert_no_credentials(value, canaries=active_secrets)
             # Ledger events/detail fields can themselves contain JSON-encoded strings.
             # Scan decoded values too so escaping cannot conceal configured canaries.
             if value.lstrip().startswith(("{", "[", '"')):
@@ -643,5 +667,407 @@ def create_app(
         except (ValueError, KeyError, TypeError, JinniError):
             raise HTTPException(400, "Invalid or unusable HAR; raw data was not saved") from None
         return checked({"task_id": task_id})
+
+    @app.get("/api/status")
+    def status_info() -> Response:
+        if runtime_config is None and vault_paths is None:
+            return checked(
+                {
+                    "mode": "isolated",
+                    "llm_mode": "offline",
+                    "llm_model": "",
+                    "llm_ready": False,
+                    "vault_enabled": False,
+                    "vault_principals": [],
+                }
+            )
+        llm_mode = runtime_config.llm.mode if runtime_config is not None else "fake"
+        llm_model = runtime_config.llm.worker.model if runtime_config is not None else ""
+        llm_ready = (
+            runtime_config is not None
+            and runtime_config.llm.mode == "openai_compatible"
+            and bool(runtime_config.llm.worker.api_key)
+        )
+        principals: list[str] = []
+        if vault_paths is not None:
+            v_file, k_file = Path(vault_paths[0]), Path(vault_paths[1])
+            if v_file.is_file() and k_file.is_file():
+                try:
+                    principals = list(SessionVault(v_file, k_file).list_principals())
+                except JinniError:
+                    principals = []
+        return checked(
+            {
+                "mode": "local_live" if llm_ready else "local_offline",
+                "llm_mode": llm_mode,
+                "llm_model": llm_model,
+                "llm_ready": llm_ready,
+                "vault_enabled": vault_paths is not None,
+                "vault_principals": principals,
+            }
+        )
+
+    @app.get("/api/chat/history")
+    def get_chat_history(task_id: str | None = None) -> Response:
+        if task_id:
+            ev_rows = read_all(
+                db,
+                "SELECT payload, ts FROM events WHERE task_id=? AND kind='CHAT_TURN'"
+                " ORDER BY event_id DESC LIMIT 30",
+                (task_id,),
+            )
+            turns: list[dict[str, Any]] = []
+            for r in reversed(ev_rows):
+                try:
+                    p = json.loads(str(r["payload"]))
+                    if isinstance(p, dict):
+                        turns.append({**p, "ts": r["ts"]})
+                except ValueError:
+                    continue
+            return checked({"turns": turns})
+        return checked({"turns": list(chat_history[-30:])})
+
+    @app.post("/api/chat")
+    async def post_chat(request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("chat payload too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("chat payload must be an object")
+            message = str(body.get("message") or "").strip()
+            if not message or len(message) > 4000:
+                raise ValueError("message must be 1..4000 characters")
+            raw_tid = body.get("task_id")
+            tid = str(raw_tid).strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+            raw_fid = body.get("finding_id")
+            fid = str(raw_fid).strip() if isinstance(raw_fid, str) and raw_fid.strip() else None
+            scan(message)
+        except CredentialLeakError:
+            raise HTTPException(
+                400, "检测到疑似明文凭据，已安全拦截；请勿在对话中输入 Token 或 Cookie"
+            ) from None
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "无效的对话请求") from None
+
+        recent_turns: list[dict[str, str]] = []
+        for item in chat_history[-6:]:
+            if isinstance(item.get("user_message"), str):
+                recent_turns.append({"role": "user", "content": item["user_message"]})
+            if isinstance(item.get("reply"), str):
+                recent_turns.append({"role": "assistant", "content": item["reply"]})
+
+        def execute() -> dict[str, Any]:
+            result = handle_chat_turn(
+                db,
+                message,
+                task_id=tid,
+                finding_id=fid,
+                history=recent_turns,
+                runtime_config=runtime_config,
+                canaries=all_canaries(),
+                provider_override=chat_provider,
+            )
+            clock = SystemClock()
+            now = clock.now_ms()
+            turn_entry = {
+                "task_id": tid,
+                "finding_id": fid,
+                "user_message": message,
+                "reply": result["reply"],
+                "suggested_actions": result["suggested_actions"],
+                "mode": result["mode"],
+                "ts": now,
+            }
+            with actions:
+                chat_history.append(turn_entry)
+                if len(chat_history) > 40:
+                    del chat_history[: len(chat_history) - 40]
+                if tid and read_one(db, "SELECT 1 FROM tasks WHERE task_id=?", (tid,)) is not None:
+                    encoded = json.dumps(turn_entry, ensure_ascii=False, sort_keys=True)
+                    with Writer(db) as writer:
+                        writer.run(
+                            lambda conn: conn.execute(
+                                "INSERT INTO events(task_id,ts,kind,ref_id,payload)"
+                                " VALUES (?,?,?,?,?)",
+                                (tid, now, "CHAT_TURN", fid or tid, encoded),
+                            ),
+                            name="workbench_chat_turn",
+                        )
+            return result
+
+        try:
+            res = await run_in_threadpool(execute)
+        except CredentialLeakError:
+            raise HTTPException(
+                400, "检测到疑似明文凭据，已安全拦截；请勿在对话中输入 Token 或 Cookie"
+            ) from None
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "对话处理失败，请检查任务上下文") from None
+        return checked(res)
+
+    @app.post("/api/tasks/{task_id}/principals")
+    async def set_task_principals(task_id: str, request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+
+        task_row = read_one(db, "SELECT config_json FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("principals payload too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("principals payload must be an object")
+            shared = str(body.get("shared_tenancy") or "UNKNOWN").strip().upper()
+            raw_list = body.get("principals")
+            if not isinstance(raw_list, list) or not raw_list:
+                raise ValueError("principals must be a non-empty list")
+            entries: list[PrincipalEntry] = []
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    raise ValueError("principal item must be an object")
+                pname = str(item.get("principal") or "").strip().lower()
+                if not pname or pname == "anon" or not re.fullmatch(r"[a-z0-9_-]{1,40}", pname):
+                    raise ValueError("invalid principal name")
+                role = str(item.get("role") or "member").strip()[:40]
+                scan(pname)
+                scan(role)
+                entries.append(
+                    PrincipalEntry(principal=pname, role=role, credential_ref=f"vault:{pname}")
+                )
+            cfg = PrincipalsConfig(shared_tenancy=shared, principals=tuple(entries))  # type: ignore[arg-type]
+
+            def execute() -> dict[str, Any]:
+                now = SystemClock().now_ms()
+                with actions, Writer(db) as writer:
+
+                    def _txn(conn: Any) -> None:
+                        row = conn.execute(
+                            "SELECT config_json FROM tasks WHERE task_id=?", (task_id,)
+                        ).fetchone()
+                        existing = json.loads(str(row[0] or "{}")) if row else {}
+                        if not isinstance(existing, dict):
+                            existing = {}
+                        existing["principals"] = cfg.model_dump(mode="json")
+                        conn.execute(
+                            "UPDATE tasks SET config_json=?, updated_at=? WHERE task_id=?",
+                            (json.dumps(existing, ensure_ascii=False), now, task_id),
+                        )
+
+                    writer.run(_txn, name="workbench_principals_set")
+                return {
+                    "status": "ok",
+                    "task_id": task_id,
+                    "shared_tenancy": cfg.shared_tenancy,
+                    "principals": [p.principal for p in cfg.principals],
+                }
+
+            result = await run_in_threadpool(execute)
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "Invalid principals configuration") from None
+        return checked(result)
+
+    @app.post("/api/tasks/{task_id}/import-source")
+    async def import_source_dir(task_id: str, request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+
+        task_row = read_one(db, "SELECT scope_json FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        scope = ScopeConfig.model_validate_json(str(task_row["scope_json"]))
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("source import payload too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("source import payload must be an object")
+            source_dir = str(body.get("source_dir") or "").strip()
+            host = str(body.get("host") or "").strip()
+            if not source_dir or not host:
+                raise ValueError("source_dir and host are required")
+            scan(source_dir)
+            scan(host)
+            src_path = Path(source_dir)
+            if not src_path.is_dir():
+                raise ValueError("source_dir does not exist or is not a directory")
+
+            def execute() -> dict[str, Any]:
+                hints = extract_source_route_hints(src_path)
+                batch = source_hints_to_ekg_batch(hints, host=host, scope=scope)
+                clock = SystemClock()
+                idgen = UlidIdGen(clock)
+                payload = json.dumps(
+                    [h.model_dump(mode="json") for h in hints],
+                    sort_keys=True,
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                art = Artifact(
+                    artifact_id=idgen.new_id("art"),
+                    kind=ArtifactKind.SOURCE,
+                    trust=Trust.TRUSTED_LOCAL,
+                    sha256=cas.put(payload),
+                    size_bytes=len(payload),
+                    media_type="application/json",
+                    parent_id=None,
+                    sanitized=True,
+                )
+                with actions, Writer(db) as writer:
+                    aid = register_artifact(writer, clock, task_id=task_id, artifact=art)
+                    sid, delta = EkgStore(writer, clock, idgen).ingest(
+                        task_id, "SOURCE_AUDIT", batch, source_artifact_id=aid
+                    )
+                return {
+                    "task_id": task_id,
+                    "snapshot_id": sid,
+                    "routes_extracted": len(hints),
+                    "missing_auth_hints": sum(1 for h in hints if h.missing_auth_hint),
+                    "delta_empty": delta.is_empty,
+                }
+
+            result = await run_in_threadpool(execute)
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(
+                400, "Invalid source directory or host outside task scope"
+            ) from None
+        return checked(result)
+
+    @app.post("/api/tasks/{task_id}/authorize")
+    async def authorize_task(task_id: str, request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+
+        task_row = read_one(db, "SELECT scope_json FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        scope = ScopeConfig.model_validate_json(str(task_row["scope_json"]))
+        if not scope.allowed_hosts:
+            raise HTTPException(400, "Task scope allowed_hosts is empty")
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("authorization payload too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("authorization payload must be an object")
+            program_name = str(body.get("program_name") or "").strip()
+            authorized_by = str(body.get("authorized_by") or "").strip()
+            valid_days = int(body.get("valid_days", 7))
+            max_rps = float(body.get("max_rps", 3.0))
+            if not program_name or not authorized_by:
+                raise ValueError("program_name and authorized_by are required")
+            if not 1 <= valid_days <= 365:
+                raise ValueError("valid_days must be in 1..365")
+            if not 0.1 <= max_rps <= 5.0:
+                raise ValueError("max_rps must be in [0.1, 5.0]")
+            scan(program_name)
+            scan(authorized_by)
+
+            def execute() -> dict[str, Any]:
+                today = dt.datetime.now(dt.UTC).date()
+                vf = today.isoformat()
+                vu = (today + dt.timedelta(days=valid_days)).isoformat()
+                auth_dir = root / "auth"
+                auth_dir.mkdir(parents=True, exist_ok=True)
+                auth_file = auth_dir / f"{task_id}.toml"
+                hosts_toml = ", ".join(json.dumps(h) for h in scope.allowed_hosts)
+                auth_file.write_text(
+                    f"program_name = {json.dumps(program_name)}\n"
+                    f"authorized_by = {json.dumps(authorized_by)}\n"
+                    "authorized = true\n"
+                    f'valid_from = "{vf}"\n'
+                    f'valid_until = "{vu}"\n'
+                    f"allowed_hosts = [{hosts_toml}]\n"
+                    f"max_rps = {max_rps}\n",
+                    encoding="utf-8",
+                )
+                verified = require_authorized_scope(auth_file, scope)
+                now = SystemClock().now_ms()
+                ev_payload = json.dumps(
+                    {
+                        "program_name": verified.program_name,
+                        "authorized_by": verified.authorized_by,
+                        "valid_until": vu,
+                        "max_rps": verified.max_rps,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                with actions, Writer(db) as writer:
+                    writer.run(
+                        lambda conn: conn.execute(
+                            "INSERT INTO events(task_id,ts,kind,ref_id,payload)"
+                            " VALUES (?,?,?,?,?)",
+                            (task_id, now, "AUTHORIZATION_CONFIGURED", task_id, ev_payload),
+                        ),
+                        name="workbench_authorize_task",
+                    )
+                return {
+                    "status": "ok",
+                    "task_id": task_id,
+                    "auth_path": str(auth_file),
+                    "program_name": verified.program_name,
+                    "valid_until": vu,
+                    "max_rps": verified.max_rps,
+                }
+
+            result = await run_in_threadpool(execute)
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "Invalid authorization parameters") from None
+        return checked(result)
+
+    @app.post("/api/vault/credentials")
+    async def provision_vault_credential(request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+
+        if vault_paths is None:
+            raise HTTPException(403, "Vault provisioning disabled in isolated mode")
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("credential payload too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("credential payload must be an object")
+            principal = str(body.get("principal") or "").strip().lower()
+            origin = str(body.get("origin") or "").strip()
+            header_name = str(body.get("header_name") or "Authorization").strip()
+            header_value = str(body.get("header_value") or "")
+            if not principal or principal == "anon":
+                raise ValueError("principal must be non-empty and cannot be anon")
+            if not origin or not header_name or not header_value.strip():
+                raise ValueError("origin, header_name and header_value are required")
+            if any(ord(c) <= 32 for c in header_name):
+                raise ValueError("invalid header_name")
+
+            def execute() -> dict[str, Any]:
+                v_file, k_file = Path(vault_paths[0]), Path(vault_paths[1])
+                with actions:
+                    trimmed = header_value.strip()
+                    if len(trimmed) >= 3 and trimmed not in runtime_canaries:
+                        runtime_canaries.append(trimmed)
+                    vault = SessionVault(vault_path=v_file, key_path=k_file)
+                    vault.set_principal(
+                        principal,
+                        allowed_origins=[origin],
+                        headers={header_name: header_value},
+                    )
+                    principals_list = list(vault.list_principals())
+                return {
+                    "status": "ok",
+                    "principal": principal,
+                    "origins": [origin],
+                    "header_names": [header_name],
+                    "vault_principals": principals_list,
+                }
+
+            result = await run_in_threadpool(execute)
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "Invalid vault credential configuration") from None
+        return checked(result)
 
     return app

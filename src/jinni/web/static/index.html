@@ -15,6 +15,14 @@
       <span class="brand-ver">local</span>
     </div>
     <nav aria-label="工作台视图">
+      <button data-view="chat">
+        <span>智能体对话</span>
+        <span class="nav-count" id="count-chat">AI</span>
+      </button>
+      <button data-view="wizard">
+        <span>SRC 引导向导</span>
+        <span class="nav-count" id="count-wizard">4步</span>
+      </button>
       <button data-view="overview" class="active">
         <span>任务与账本</span>
         <span class="nav-count" id="count-overview">0</span>
@@ -33,8 +41,8 @@
       </button>
     </nav>
     <div class="sidebar-foot">
-      <span class="status-dot" aria-hidden="true"></span>
-      <span>127.0.0.1 · 离线账本</span>
+      <span class="status-dot" id="runtime-dot" aria-hidden="true"></span>
+      <span id="runtime-badge">127.0.0.1 · 离线账本</span>
     </div>
   </aside>
 
@@ -124,6 +132,108 @@
         </div>
         <div id="eval-results">
           <div class="empty">点击「运行 7 场景本地靶场」查看实证闭环结果，或点击「运行黄金集评测」检查离线阈值。</div>
+        </div>
+      </section>
+
+      <section id="chat" class="view" hidden>
+        <div class="chat-shell">
+          <div class="chat-toolbar">
+            <select id="chat-task-select" class="search-input" aria-label="对话关联任务"></select>
+            <select id="chat-finding-select" class="search-input" aria-label="对话关联结论"></select>
+            <span id="chat-mode-pill" class="code-chip">离线模式</span>
+          </div>
+          <div class="chat-chips" id="chat-quick-chips">
+            <button type="button" class="btn btn-sm" data-prompt="总结当前任务的漏洞结论、待人工确认项与剩余预算">总结当前进展</button>
+            <button type="button" class="btn btn-sm" data-prompt="请解释当前选中结论的推理依据、原因码与缺失证据">解释选中结论</button>
+            <button type="button" class="btn btn-sm" data-prompt="检查是否有会话过期或 CSRF 阻塞的可续跑假设">检查可续跑项</button>
+            <button type="button" class="btn btn-sm" data-prompt="我想从零跑一次授权 SRC，请给出清晰的操作步骤">如何跑授权 SRC</button>
+          </div>
+          <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+          <div class="chat-composer">
+            <textarea id="chat-input" class="chat-input" rows="2" maxlength="4000" placeholder="向 Jinni 智能体提问（例如：这条 NEEDS_HUMAN_INPUT 还差什么？如何导出报告？请勿粘贴明文凭据）" aria-label="智能体对话输入"></textarea>
+            <button id="chat-send" class="btn primary" type="button">发送</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="wizard" class="view" hidden>
+        <div class="wizard-grid">
+          <article class="panel-card wizard-card">
+            <div class="card-top">
+              <h3 class="card-title">1. 创建任务 · 角色矩阵 · 授权范围</h3>
+              <span class="code-chip">Step 1</span>
+            </div>
+            <p class="mono-meta">先创建授权任务并配置测试主体与书面授权边界（默认严格限定 allowlist）。</p>
+            <div class="wizard-fields">
+              <input id="wiz-task-name" class="search-input" type="text" placeholder="任务名称（如 acme-src-2026）" aria-label="向导任务名称">
+              <input id="wiz-task-hosts" class="search-input" type="text" placeholder="授权域名（逗号分隔，如 api.example.com）" aria-label="向导授权域名">
+              <button id="wiz-create-task" class="btn primary" type="button">创建任务并设为当前</button>
+            </div>
+            <div class="wizard-fields">
+              <select id="wiz-task-select" class="search-input" aria-label="向导目标任务"></select>
+              <select id="wiz-shared-tenancy" class="search-input ops-select-sm" aria-label="租户隔离关系">
+                <option value="NO">租户隔离: NO (独立账号)</option>
+                <option value="UNKNOWN">租户隔离: UNKNOWN</option>
+                <option value="YES">租户隔离: YES (共享空间)</option>
+              </select>
+              <input id="wiz-principals" class="search-input" type="text" value="user_a, user_b" placeholder="测试主体（逗号分隔，如 user_a, user_b）" aria-label="测试主体">
+              <button id="wiz-save-principals" class="btn" type="button">保存角色矩阵</button>
+            </div>
+            <div class="wizard-fields">
+              <input id="wiz-auth-program" class="search-input" type="text" placeholder="SRC 项目名（如 acme-bounty）" aria-label="SRC 项目名">
+              <input id="wiz-auth-by" class="search-input" type="text" placeholder="授权人（如 security@acme.test）" aria-label="授权人">
+              <input id="wiz-auth-days" class="search-input ops-select-sm" type="number" min="1" max="365" value="7" aria-label="有效天数">
+              <input id="wiz-auth-rps" class="search-input ops-select-sm" type="number" min="0.1" max="5" step="0.5" value="3.0" aria-label="限速 RPS">
+              <button id="wiz-save-auth" class="btn" type="button">生成授权凭据档</button>
+            </div>
+          </article>
+
+          <article class="panel-card wizard-card">
+            <div class="card-top">
+              <h3 class="card-title">2. 凭据保险库（SessionVault 加密盲化）</h3>
+              <span class="code-chip" id="wiz-vault-state">检测中</span>
+            </div>
+            <p class="mono-meta" id="wiz-vault-hint">仅本地 `jinni start` 模式可在此录入凭据；明文不入数据库、不在日志或对话中回显。</p>
+            <div class="wizard-fields">
+              <input id="wiz-vault-principal" class="search-input ops-select-sm" type="text" value="user_a" placeholder="主体（如 user_a）" aria-label="Vault 主体">
+              <input id="wiz-vault-origin" class="search-input" type="text" placeholder="绑定源站 Origin（如 https://api.example.com:443）" aria-label="绑定源站 Origin">
+              <input id="wiz-vault-header" class="search-input ops-select-sm" type="text" value="Authorization" placeholder="请求头名（如 Authorization / Cookie）" aria-label="凭据头名">
+              <input id="wiz-vault-value" class="search-input" type="password" autocomplete="off" placeholder="凭据明文（提交后立即清空）" aria-label="凭据明文">
+              <button id="wiz-save-vault" class="btn" type="button">加密写入 Vault</button>
+            </div>
+            <div id="wiz-vault-principals" class="mono-meta">已登记主体：—</div>
+          </article>
+
+          <article class="panel-card wizard-card">
+            <div class="card-top">
+              <h3 class="card-title">3. 导入灰盒/黑盒材料</h3>
+              <span class="code-chip">Step 3</span>
+            </div>
+            <p class="mono-meta">支持在左侧「任务与账本」上传 OpenAPI / Recon / JS / HAR，或直接指定本地授权源码目录提取灰盒路由线索。</p>
+            <div class="wizard-fields">
+              <input id="wiz-source-dir" class="search-input" type="text" placeholder="本地源码目录（如 docker/range）" aria-label="本地源码目录">
+              <input id="wiz-source-host" class="search-input" type="text" placeholder="绑定 Host（如 api.example.com）" aria-label="源码绑定 Host">
+              <button id="wiz-import-source" class="btn" type="button">导入源码线索</button>
+            </div>
+            <div class="wizard-fields">
+              <button id="wiz-jump-overview" class="btn" type="button">前往上传 OpenAPI / Recon / JS</button>
+              <button id="wiz-jump-eval" class="btn" type="button">前往上传 .har 抓包</button>
+            </div>
+          </article>
+
+          <article class="panel-card wizard-card">
+            <div class="card-top">
+              <h3 class="card-title">4. 自检 · 运行 · 导出 SRC 报告</h3>
+              <span class="code-chip">Step 4</span>
+            </div>
+            <p class="mono-meta">先跑黄金集门禁与本地靶场验证流水线健康度，再进入结论页审阅与一键导出脱敏 SRC 报告。</p>
+            <div class="wizard-fields">
+              <button id="wiz-run-eval" class="btn" type="button">运行黄金集门禁</button>
+              <button id="wiz-run-range" class="btn primary" type="button">运行 7 场景本地靶场</button>
+              <button id="wiz-open-findings" class="btn" type="button">查看结论并导出 SRC 报告</button>
+              <button id="wiz-open-chat" class="btn" type="button">去和智能体分析结果</button>
+            </div>
+          </article>
         </div>
       </section>
     </main>
