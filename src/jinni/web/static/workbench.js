@@ -666,6 +666,86 @@ function executeChatAction(btn, act) {
         notice(`已创建授权任务 ${res.name} (${res.task_id})`);
       }
     );
+    return;
+  }
+  if (act.type === "launch_mission") {
+    launchManagedMission(btn, params);
+  }
+}
+
+async function launchManagedMission(btn, params) {
+  const container = $("chat-messages");
+  btn.disabled = true;
+  notice("正在自动建项并提交后台托管作业…");
+  try {
+    const res = await api("/api/missions/launch", "POST", JSON.stringify(params));
+    const job = res.job;
+    if (!container || !job) {
+      await refresh();
+      notice(`已建项并启动托管作业 (${res.task_id})`);
+      return;
+    }
+
+    const card = el("div", null, "chat-bubble assistant job-card");
+    const top = el("div", null, "card-top");
+    const statusBadge = badge(job.status);
+    top.append(statusBadge, el("span", `${job.job_id} · ${res.task_id}`, "mono-meta"));
+    const msgNode = el("p", job.message || "作业已入队", "chat-text");
+    const bar = el("progress");
+    bar.className = "job-progress";
+    bar.max = 100;
+    bar.value = job.progress || 0;
+
+    const actionsRow = el("div", null, "chat-actions");
+    const cancelBtn = el("button", "取消作业", "btn btn-sm");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", async () => {
+      cancelBtn.disabled = true;
+      try {
+        await api(`/api/jobs/${encodeURIComponent(job.job_id)}/cancel`, "POST", "{}");
+      } catch (err) {
+        notice(err.message, true);
+      }
+    });
+    const viewBtn = el("button", "查看任务与账本", "btn btn-sm");
+    viewBtn.type = "button";
+    viewBtn.addEventListener("click", () => switchView("overview"));
+    actionsRow.append(cancelBtn, viewBtn);
+
+    card.append(top, msgNode, bar, actionsRow);
+    container.append(card);
+    container.scrollTop = container.scrollHeight;
+
+    const poll = async () => {
+      for (let i = 0; i < 60; i++) {
+        await new Promise((r) => setTimeout(r, 400));
+        let cur;
+        try {
+          cur = await api(`/api/jobs/${encodeURIComponent(job.job_id)}`);
+        } catch {
+          return;
+        }
+        statusBadge.textContent = cur.status;
+        statusBadge.className = "badge " + cur.status;
+        bar.value = cur.progress || 0;
+        let summaryText = `${cur.stage} (${cur.progress || 0}%) · ${cur.message || ""}`;
+        if (cur.result && typeof cur.result === "object") {
+          summaryText += `\n已索引端点: ${cur.result.endpoints_indexed ?? 0} · 提取路由: ${cur.result.routes_extracted ?? 0} · 缺鉴权线索: ${cur.result.missing_auth_hints ?? 0}`;
+        }
+        msgNode.textContent = summaryText;
+        if (["COMPLETED", "FAILED", "CANCELLED"].includes(cur.status)) {
+          cancelBtn.disabled = true;
+          await refresh();
+          if ($("chat-task-select")) $("chat-task-select").value = res.task_id;
+          notice(`托管作业 ${cur.job_id} 状态: ${cur.status}`);
+          return;
+        }
+      }
+    };
+    await poll();
+  } catch (e) {
+    notice(e.message, true);
+    btn.disabled = false;
   }
 }
 

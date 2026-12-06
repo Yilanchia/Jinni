@@ -7,7 +7,8 @@ import json
 import re
 import tempfile
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from jinni.ledger.cas import Cas
 from jinni.ledger.db import init_db
 from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
+from jinni.materials import index_l0
 from jinni.materials.read_l2 import read_locator
 from jinni.packs.source_audit import extract_source_route_hints, source_hints_to_ekg_batch
 from jinni.packs.webapi.authorization import require_authorized_scope
@@ -52,6 +54,7 @@ from jinni.report.render import (
 )
 from jinni.web.chat import handle_chat_turn
 from jinni.web.demo import import_har, seed_demo
+from jinni.web.jobs import JobHandle, JobManager
 
 STATIC = Path(__file__).with_name("static")
 RESOURCES = Path(__file__).with_name("resources")
@@ -85,7 +88,17 @@ def create_app(
     secrets = tuple(dict.fromkeys(s for s in runtime_secrets if s))
     runtime_canaries: list[str] = []
     actions = threading.Lock()
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    job_manager_holder: list[JobManager] = []
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if job_manager_holder:
+                job_manager_holder[0].shutdown(wait=True)
+
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=_lifespan)
     latest_eval: dict[str, Any] | None = None
     chat_history: list[dict[str, Any]] = []
 
@@ -93,6 +106,9 @@ def create_app(
         if not runtime_canaries:
             return secrets
         return tuple(dict.fromkeys([*secrets, *runtime_canaries]))
+
+    job_manager = JobManager(db, canaries=all_canaries)
+    job_manager_holder.append(job_manager)
 
     def scan(value: Any) -> None:
         active_secrets = all_canaries()
@@ -1069,5 +1085,226 @@ def create_app(
         except (ValueError, KeyError, TypeError, JinniError):
             raise HTTPException(400, "Invalid vault credential configuration") from None
         return checked(result)
+
+    @app.get("/api/jobs")
+    def list_jobs_route(task_id: str | None = None) -> Response:
+        return checked({"jobs": job_manager.list_jobs(task_id=task_id)})
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job_route(job_id: str) -> Response:
+        job = job_manager.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Job not found")
+        return checked(job)
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job_route(job_id: str) -> Response:
+        job = job_manager.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Job not found")
+        return checked({"job_id": job_id, "cancelled": job_manager.cancel(job_id)})
+
+    @app.post("/api/missions/launch")
+    async def launch_mission(request: Request) -> Response:
+        from starlette.concurrency import run_in_threadpool
+
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("mission payload too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("mission payload must be an object")
+            mission_type = str(body.get("mission_type") or "source_audit").strip()
+            if mission_type not in ("source_audit", "webapi_src"):
+                raise ValueError("mission_type must be source_audit or webapi_src")
+            task_name = str(body.get("task_name") or "").strip()[:120]
+            target_host = str(body.get("target_host") or "").strip().lower()[:120]
+            if not task_name or not target_host or "://" in target_host:
+                raise ValueError("valid task_name and target_host are required")
+            if any(c.isspace() for c in target_host):
+                raise ValueError("target_host must not contain whitespace")
+            raw_source = body.get("source_dir")
+            source_dir = (
+                str(raw_source).strip()[:300]
+                if isinstance(raw_source, str) and raw_source.strip()
+                else ""
+            )
+            if source_dir and not Path(source_dir).is_dir():
+                raise ValueError("source_dir does not exist or is not a directory")
+            raw_prins = body.get("principals") or ["user_a", "user_b"]
+            if not isinstance(raw_prins, list) or not raw_prins:
+                raise ValueError("principals must be a non-empty list")
+            principals_list: list[PrincipalEntry] = []
+            for p_raw in raw_prins[:10]:
+                pname = str(p_raw).strip().lower()
+                if not pname or pname == "anon" or not re.fullmatch(r"[a-z0-9_-]{1,40}", pname):
+                    raise ValueError("invalid principal name")
+                principals_list.append(
+                    PrincipalEntry(principal=pname, role="member", credential_ref=f"vault:{pname}")
+                )
+            shared = str(body.get("shared_tenancy") or "NO").strip().upper()
+            if shared not in ("NO", "UNKNOWN", "YES"):
+                raise ValueError("invalid shared_tenancy")
+            program_name = str(body.get("program_name") or task_name).strip()[:120]
+            authorized_by = str(body.get("authorized_by") or "local-operator").strip()[:120]
+            max_rps = float(body.get("max_rps", 3.0))
+            if not 0.1 <= max_rps <= 5.0:
+                raise ValueError("max_rps must be in [0.1, 5.0]")
+            scan(body)
+
+            hostname = target_host.rsplit(":", 1)[0] if ":" in target_host else target_host
+            allowed_ports: tuple[int, ...] = ()
+            if ":" in target_host:
+                allowed_ports = (int(target_host.rsplit(":", 1)[1]),)
+            scope = ScopeConfig(allowed_hosts=(hostname,), allowed_ports=allowed_ports)
+            principals_cfg = PrincipalsConfig(
+                shared_tenancy=shared,  # type: ignore[arg-type]
+                principals=tuple(principals_list),
+            )
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "Invalid mission launch parameters") from None
+
+        def setup_and_enqueue() -> dict[str, Any]:
+            clock = SystemClock()
+            idgen = UlidIdGen(clock)
+            tid = idgen.new_id("tsk")
+            bid = idgen.new_id("bud")
+            now = clock.now_ms()
+            limits = BudgetLimits(
+                max_steps=300,
+                max_prompt_tokens=150_000,
+                max_completion_tokens=30_000,
+                max_http_requests=200,
+            )
+            cfg_json = json.dumps(
+                {"principals": principals_cfg.model_dump(mode="json")},
+                ensure_ascii=False,
+            )
+            routes_extracted = 0
+            missing_auth_hints = 0
+
+            with actions, Writer(db) as writer:
+
+                def _create_txn(conn: Any) -> None:
+                    conn.execute(
+                        "INSERT INTO tasks"
+                        "(task_id,name,state,scope_json,config_json,created_at,updated_at)"
+                        " VALUES (?,?,?,?,?,?,?)",
+                        (tid, task_name, "RUNNING", scope.model_dump_json(), cfg_json, now, now),
+                    )
+                    budget.create(
+                        conn,
+                        budget_id=bid,
+                        task_id=tid,
+                        level=BudgetLevel.TASK,
+                        owner_id=tid,
+                        limits=limits,
+                    )
+
+                writer.run(_create_txn, name="mission_create_task")
+
+                today = dt.datetime.now(dt.UTC).date()
+                vu = (today + dt.timedelta(days=7)).isoformat()
+                auth_dir = root / "auth"
+                auth_dir.mkdir(parents=True, exist_ok=True)
+                auth_file = auth_dir / f"{tid}.toml"
+                hosts_toml = ", ".join(json.dumps(h) for h in scope.allowed_hosts)
+                auth_file.write_text(
+                    f"program_name = {json.dumps(program_name)}\n"
+                    f"authorized_by = {json.dumps(authorized_by)}\n"
+                    "authorized = true\n"
+                    f'valid_from = "{today.isoformat()}"\n'
+                    f'valid_until = "{vu}"\n'
+                    f"allowed_hosts = [{hosts_toml}]\n"
+                    f"max_rps = {max_rps}\n",
+                    encoding="utf-8",
+                )
+                require_authorized_scope(auth_file, scope)
+
+                if source_dir:
+                    hints = extract_source_route_hints(source_dir)
+                    batch = source_hints_to_ekg_batch(hints, host=target_host, scope=scope)
+                    routes_extracted = len(hints)
+                    missing_auth_hints = sum(1 for h in hints if h.missing_auth_hint)
+                    payload = json.dumps(
+                        [h.model_dump(mode="json") for h in hints],
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    art = Artifact(
+                        artifact_id=idgen.new_id("art"),
+                        kind=ArtifactKind.SOURCE,
+                        trust=Trust.TRUSTED_LOCAL,
+                        sha256=cas.put(payload),
+                        size_bytes=len(payload),
+                        media_type="application/json",
+                        parent_id=None,
+                        sanitized=True,
+                    )
+                    aid = register_artifact(writer, clock, task_id=tid, artifact=art)
+                    EkgStore(writer, clock, idgen).ingest(
+                        tid, "SOURCE_AUDIT", batch, source_artifact_id=aid
+                    )
+
+            def _run_mission(handle: JobHandle) -> dict[str, Any]:
+                handle.update("verify_setup", 30, "校验任务账本、Scope 与授权边界")
+                l0 = index_l0.build(db, tid)
+                handle.update("triage", 65, f"构建 L0 索引完成（{len(l0.routes)} 个端点）")
+
+                eval_passed = None
+                if mission_type == "webapi_src":
+                    rep = run_eval(
+                        golden_dir or RESOURCES / "golden",
+                        thresholds_path=thresholds_path or RESOURCES / "thresholds.toml",
+                    )
+                    eval_passed = rep.thresholds_passed
+
+                handle.check_cancelled()
+                next_state = "COMPLETED" if mission_type == "source_audit" else "PAUSED"
+                ts_end = SystemClock().now_ms()
+                summary = {
+                    "task_id": tid,
+                    "mission_type": mission_type,
+                    "endpoints_indexed": len(l0.routes),
+                    "routes_extracted": routes_extracted,
+                    "missing_auth_hints": missing_auth_hints,
+                    "eval_passed": eval_passed,
+                    "next_state": next_state,
+                }
+                summary_json = json.dumps(summary, ensure_ascii=False, sort_keys=True)
+                with actions, Writer(db) as writer:
+
+                    def _fin(conn: Any) -> None:
+                        conn.execute(
+                            "UPDATE tasks SET state=?, updated_at=? WHERE task_id=?",
+                            (next_state, ts_end, tid),
+                        )
+                        conn.execute(
+                            "INSERT INTO events(task_id,ts,kind,ref_id,payload)"
+                            " VALUES (?,?,?,?,?)",
+                            (tid, ts_end, "MISSION_TRIAGE_SUMMARY", tid, summary_json),
+                        )
+
+                    writer.run(_fin, name="mission_finalize")
+                handle.update("done", 95, "托管建项与预扫描已完成")
+                return summary
+
+            job = job_manager.submit(tid, f"mission_{mission_type}", _run_mission)
+            return {
+                "status": "launched",
+                "task_id": tid,
+                "job": job,
+                "routes_extracted": routes_extracted,
+                "missing_auth_hints": missing_auth_hints,
+            }
+
+        try:
+            res = await run_in_threadpool(setup_and_enqueue)
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(
+                400, "Failed to launch mission; check scope and directory"
+            ) from None
+        return checked(res)
 
     return app

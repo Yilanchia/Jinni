@@ -990,6 +990,26 @@ li {
   border-color: var(--indigo);
 }
 
+.job-card {
+  border-color: var(--border-strong);
+  width: min(560px, 95%);
+}
+
+.job-progress {
+  width: 100%;
+  height: 7px;
+  margin-top: 8px;
+}
+
+.badge.QUEUED, .badge.RUNNING {
+  color: var(--indigo);
+  border-color: rgba(129, 140, 248, 0.35);
+}
+
+.badge.CANCELLED {
+  color: var(--muted);
+}
+
 /* SRC Wizard */
 .wizard-grid {
   display: grid;

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,7 @@ from jinni.contracts.llm import LLMRouterError, LLMTransientError
 from jinni.kernel.supervisor import list_resumable_hypotheses
 from jinni.ledger.reader import read_all, read_one
 from jinni.llm.router import OpenAICompatibleProvider, ProviderRequest
+from jinni.packs.source_audit import extract_source_route_hints
 from jinni.report.render import CredentialLeakError, assert_no_credentials
 
 ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
@@ -24,6 +27,7 @@ ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
         "resume_task",
         "export_finding",
         "create_task",
+        "launch_mission",
     }
 )
 ALLOWED_VIEWS: frozenset[str] = frozenset(
@@ -45,6 +49,13 @@ _CHAT_SYSTEM_PROMPT = (
     '   - "export_finding": params={"task_id": "<task_id>", '
     '"finding_id": "<finding_id>", "format": "md"|"json"}\n'
     '   - "create_task": params={"name": "<name>", "allowed_hosts": ["host1"]}\n'
+    '   - "launch_mission": params={"mission_type": "source_audit"|"webapi_src", '
+    '"task_name": "<name>", "target_host": "<host>", "source_dir": "<optional path>", '
+    '"principals": ["user_a", "user_b"], "shared_tenancy": "NO"|"UNKNOWN"|"YES", '
+    '"program_name": "<name>", "authorized_by": "local-operator", "max_rps": 3.0}\n'
+    "当用户提出一个授权目标域名或本地代码库并希望自动建项托管挖掘时，请生成清晰的"
+    "《立项与托管计划单》并附带一张 `launch_mission` 动作卡供用户点击确认"
+    "（不要声称已经开始发包）。\n"
     "请严格输出单个 JSON 对象（不要加多余前缀）：\n"
     '{"reply": "<简体中文回复，支持清晰分点>", '
     '"suggested_actions": [{"type": "...", "label": "<按钮中文名>", "params": {...}}]}'
@@ -292,6 +303,62 @@ def sanitize_actions(
             if not name or not isinstance(hosts, list) or not hosts:
                 continue
             params.update({"name": name, "allowed_hosts": hosts})
+        elif atype == "launch_mission":
+            mtype = str(raw_params.get("mission_type") or "").strip()
+            tname = str(raw_params.get("task_name") or "").strip()[:120]
+            thost = str(raw_params.get("target_host") or "").strip().lower()[:120]
+            if (
+                mtype not in ("source_audit", "webapi_src")
+                or not tname
+                or not thost
+                or "://" in thost
+                or any(c.isspace() for c in thost)
+            ):
+                continue
+            raw_src = raw_params.get("source_dir")
+            sdir = (
+                str(raw_src).strip()[:300]
+                if isinstance(raw_src, str) and raw_src.strip()
+                else ""
+            )
+            raw_prin = raw_params.get("principals")
+            if isinstance(raw_prin, list) and raw_prin:
+                prins = [
+                    str(p).strip().lower()[:40]
+                    for p in raw_prin[:10]
+                    if isinstance(p, str)
+                    and p.strip()
+                    and p.strip().lower() != "anon"
+                    and re.fullmatch(r"[a-z0-9_-]{1,40}", p.strip().lower())
+                ]
+            else:
+                prins = ["user_a", "user_b"]
+            if not prins:
+                prins = ["user_a", "user_b"]
+            shared = str(raw_params.get("shared_tenancy") or "NO").strip().upper()
+            if shared not in ("NO", "UNKNOWN", "YES"):
+                shared = "NO"
+            prog = str(raw_params.get("program_name") or tname).strip()[:120]
+            auth_by = str(raw_params.get("authorized_by") or "local-operator").strip()[:120]
+            try:
+                rps = float(raw_params.get("max_rps", 3.0))
+            except (TypeError, ValueError):
+                rps = 3.0
+            if not 0.1 <= rps <= 5.0:
+                rps = 3.0
+            params.update(
+                {
+                    "mission_type": mtype,
+                    "task_name": tname,
+                    "target_host": thost,
+                    "source_dir": sdir,
+                    "principals": prins,
+                    "shared_tenancy": shared,
+                    "program_name": prog,
+                    "authorized_by": auth_by,
+                    "max_rps": rps,
+                }
+            )
         else:
             for k, v in list(raw_params.items())[:4]:
                 sv = _sanitize_param_value(v)
@@ -306,6 +373,69 @@ def sanitize_actions(
     return cleaned
 
 
+_WIN_PATH_RE = re.compile(r"([A-Za-z]:[/\\][^\s,，。；;\"']+)")
+_REL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+)")
+_HOST_TOKEN_RE = re.compile(
+    r"(?:https?://)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})+(?::\d{1,5})?)",
+    re.IGNORECASE,
+)
+
+
+def _detect_mission_intent(message: str) -> dict[str, Any] | None:
+    q = message.strip()
+    ql = q.lower()
+    if not any(
+        kw in ql
+        for kw in ("建项", "立项", "建立", "托管", "审计", "挖掘", "开挖", "帮我测", "扫描")
+    ):
+        return None
+
+    source_dir = ""
+    for pat in (_WIN_PATH_RE, _REL_PATH_RE):
+        for match in pat.finditer(q):
+            cand = match.group(1).rstrip("/\\")
+            if Path(cand).is_dir():
+                source_dir = cand
+                break
+        if source_dir:
+            break
+
+    target_host = ""
+    for m in _HOST_TOKEN_RE.finditer(q):
+        cand_host = m.group(1).lower()
+        if cand_host.endswith((".py", ".js", ".ts", ".json", ".har", ".yaml", ".yml", ".toml")):
+            continue
+        target_host = cand_host
+        break
+
+    if not source_dir and not target_host:
+        return None
+
+    mission_type = "source_audit" if source_dir else "webapi_src"
+    if not target_host:
+        target_host = "127.0.0.1"
+    base_label = (Path(source_dir).name if source_dir else target_host).lower()
+    slug = re.sub(r"[^a-z0-9-]+", "-", base_label).strip("-")
+    task_name = f"mission-{slug or 'src'}"[:64]
+
+    route_count = 0
+    missing_auth = 0
+    if source_dir:
+        with contextlib.suppress(Exception):
+            hints = extract_source_route_hints(source_dir)
+            route_count = len(hints)
+            missing_auth = sum(1 for h in hints if h.missing_auth_hint)
+
+    return {
+        "mission_type": mission_type,
+        "task_name": task_name,
+        "target_host": target_host,
+        "source_dir": source_dir,
+        "route_count": route_count,
+        "missing_auth": missing_auth,
+    }
+
+
 def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, Any]:
     """零额度离线研究副驾驶：基于脱敏图谱/账本状态提供可操作中文建议。"""
     q = message.strip().lower()
@@ -315,6 +445,49 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
     counts = ctx.get("status_counts") or {}
     resumables = ctx.get("resumable_hypotheses") or []
     selected = ctx.get("selected_finding")
+
+    mission = _detect_mission_intent(message)
+    if mission is not None:
+        mtype = mission["mission_type"]
+        lines = [
+            "已为你生成**《立项与托管计划单》**（点击下方按钮授权后将自动建项并入后台托管）：",
+            f"- 作业模式：`{mtype}` · 任务名称：`{mission['task_name']}`",
+            f"- 授权 Scope：`{mission['target_host']}`"
+            " · 测试主体：`user_a, user_b`（`shared_tenancy=NO`）",
+        ]
+        if mission["source_dir"]:
+            lines.append(
+                f"- 本地代码库预扫描：`{mission['source_dir']}`"
+                f"（发现 **{mission['route_count']}** 条路由线索，"
+                f"其中 **{mission['missing_auth']}** 条疑似缺少鉴权）"
+            )
+        lines.append("- 安全边界：按白名单 `max_rps=3.0` 限流，写操作强制挂起待人工审批。")
+        return {
+            "reply": "\n".join(lines),
+            "suggested_actions": [
+                {
+                    "type": "launch_mission",
+                    "label": "确认授权并一键建项托管",
+                    "params": {
+                        "mission_type": mtype,
+                        "task_name": mission["task_name"],
+                        "target_host": mission["target_host"],
+                        "source_dir": mission["source_dir"],
+                        "principals": ["user_a", "user_b"],
+                        "shared_tenancy": "NO",
+                        "program_name": mission["task_name"],
+                        "authorized_by": "local-operator",
+                        "max_rps": 3.0,
+                    },
+                },
+                {
+                    "type": "switch_view",
+                    "label": "去「SRC 引导向导」微调参数",
+                    "params": {"view": "wizard"},
+                },
+            ],
+            "mode": "offline",
+        }
 
     if selected and any(
         kw in q
