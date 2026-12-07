@@ -710,7 +710,10 @@ async function launchManagedMission(btn, params) {
     const viewBtn = el("button", "查看任务与账本", "btn btn-sm");
     viewBtn.type = "button";
     viewBtn.addEventListener("click", () => switchView("overview"));
-    actionsRow.append(cancelBtn, viewBtn);
+    const findingsBtn = el("button", "查看发现结论", "btn btn-sm");
+    findingsBtn.type = "button";
+    findingsBtn.addEventListener("click", () => switchView("findings"));
+    actionsRow.append(cancelBtn, viewBtn, findingsBtn);
 
     card.append(top, msgNode, bar, actionsRow);
     container.append(card);
@@ -731,6 +734,7 @@ async function launchManagedMission(btn, params) {
         let summaryText = `${cur.stage} (${cur.progress || 0}%) · ${cur.message || ""}`;
         if (cur.result && typeof cur.result === "object") {
           summaryText += `\n已索引端点: ${cur.result.endpoints_indexed ?? 0} · 提取路由: ${cur.result.routes_extracted ?? 0} · 缺鉴权线索: ${cur.result.missing_auth_hints ?? 0}`;
+          summaryText += `\n候选审计: ${cur.result.candidates_analyzed ?? 0} · 生成线索: ${cur.result.findings_created ?? 0} · 模式: ${cur.result.audit_mode || "offline"}`;
         }
         msgNode.textContent = summaryText;
         if (["COMPLETED", "FAILED", "CANCELLED"].includes(cur.status)) {

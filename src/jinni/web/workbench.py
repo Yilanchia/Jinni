@@ -30,6 +30,7 @@ from jinni.gateway.vault import SessionVault
 from jinni.graph.ekg import EkgStore
 from jinni.kernel.orchestrator import register_artifact
 from jinni.kernel.resolution import UNRESOLVED_INTENT, resolve_finding
+from jinni.kernel.source_worker import run_source_audit_mission
 from jinni.kernel.supervisor import list_resumable_hypotheses
 from jinni.ledger import budget
 from jinni.ledger.budget import BudgetLevel
@@ -39,7 +40,11 @@ from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
 from jinni.materials import index_l0
 from jinni.materials.read_l2 import read_locator
-from jinni.packs.source_audit import extract_source_route_hints, source_hints_to_ekg_batch
+from jinni.packs.source_audit import (
+    SourceRouteHint,
+    extract_source_route_hints,
+    source_hints_to_ekg_batch,
+)
 from jinni.packs.webapi.authorization import require_authorized_scope
 from jinni.packs.webapi.har import ScopeConfig
 from jinni.packs.webapi.js_extract import parse_js_file
@@ -75,6 +80,7 @@ def create_app(
     runtime_config: RuntimeConfig | None = None,
     vault_paths: tuple[Path | str, Path | str] | None = None,
     chat_provider: Any = None,
+    audit_provider: Any = None,
 ) -> FastAPI:
     root = Path(data_dir)
     db = root / "jinni.db"
@@ -1183,6 +1189,7 @@ def create_app(
             )
             routes_extracted = 0
             missing_auth_hints = 0
+            extracted_hints: list[SourceRouteHint] = []
 
             with actions, Writer(db) as writer:
 
@@ -1224,6 +1231,7 @@ def create_app(
 
                 if source_dir:
                     hints = extract_source_route_hints(source_dir)
+                    extracted_hints.extend(hints)
                     batch = source_hints_to_ekg_batch(hints, host=target_host, scope=scope)
                     routes_extracted = len(hints)
                     missing_auth_hints = sum(1 for h in hints if h.missing_auth_hint)
@@ -1248,9 +1256,31 @@ def create_app(
                     )
 
             def _run_mission(handle: JobHandle) -> dict[str, Any]:
-                handle.update("verify_setup", 30, "校验任务账本、Scope 与授权边界")
+                handle.update("verify_setup", 20, "校验任务账本、Scope 与授权边界")
                 l0 = index_l0.build(db, tid)
-                handle.update("triage", 65, f"构建 L0 索引完成（{len(l0.routes)} 个端点）")
+                handle.update("triage", 30, f"构建 L0 索引完成（{len(l0.routes)} 个端点）")
+
+                audit_summary: dict[str, Any] = {
+                    "files_indexed": 0,
+                    "symbols_indexed": 0,
+                    "candidates_analyzed": 0,
+                    "findings_created": 0,
+                    "finding_ids": [],
+                    "audit_mode": "none",
+                }
+                if source_dir:
+                    audit_summary = run_source_audit_mission(
+                        db,
+                        task_id=tid,
+                        source_dir=source_dir,
+                        target_host=target_host,
+                        hints=extracted_hints,
+                        runtime_config=runtime_config,
+                        provider_override=audit_provider,
+                        canaries=all_canaries(),
+                        on_progress=handle.update,
+                        check_cancelled=handle.check_cancelled,
+                    )
 
                 eval_passed = None
                 if mission_type == "webapi_src":
@@ -1269,6 +1299,12 @@ def create_app(
                     "endpoints_indexed": len(l0.routes),
                     "routes_extracted": routes_extracted,
                     "missing_auth_hints": missing_auth_hints,
+                    "files_indexed": audit_summary["files_indexed"],
+                    "symbols_indexed": audit_summary["symbols_indexed"],
+                    "candidates_analyzed": audit_summary["candidates_analyzed"],
+                    "findings_created": audit_summary["findings_created"],
+                    "finding_ids": audit_summary["finding_ids"],
+                    "audit_mode": audit_summary["audit_mode"],
                     "eval_passed": eval_passed,
                     "next_state": next_state,
                 }

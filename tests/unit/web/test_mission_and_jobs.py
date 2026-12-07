@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 
+from jinni.contracts.llm import LLMResponse
 from jinni.ledger.db import init_db
 from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
@@ -122,6 +125,14 @@ def test_agent_proposes_and_launches_managed_mission(tmp_path: Path) -> None:
             time.sleep(0.05)
         assert final_job is not None and final_job["status"] == "COMPLETED"
         assert final_job["result"]["endpoints_indexed"] >= 8
+        assert final_job["result"]["findings_created"] >= 1
+        assert final_job["result"]["audit_mode"] == "offline"
+
+        findings_resp = client.get("/api/findings")
+        assert findings_resp.status_code == 200
+        task_findings = [f for f in findings_resp.json()["findings"] if f["task_id"] == tid]
+        assert len(task_findings) == final_job["result"]["findings_created"]
+        assert all(f["status"] == "INDETERMINATE" for f in task_findings)
 
         jobs_list = client.get(f"/api/jobs?task_id={tid}").json()["jobs"]
         assert len(jobs_list) == 1 and jobs_list[0]["job_id"] == job_id
@@ -175,3 +186,72 @@ def test_launch_mission_sanitization_and_static_ui_safety() -> None:
     assert "innerHTML" not in js_src
     assert "outerHTML" not in js_src
     assert "insertAdjacentHTML" not in js_src
+    assert "查看发现结论" in js_src
+
+
+def test_launch_mission_with_live_audit_provider(tmp_path: Path) -> None:
+    src_dir = tmp_path / "svc"
+    src_dir.mkdir()
+    (src_dir / "routes.py").write_text(
+        "@app.get('/private/orders/{order_id}')\n"
+        "def get_private_order(order_id: str):\n"
+        "    return {'order_id': order_id, 'phone': '13800000001'}\n",
+        encoding="utf-8",
+    )
+
+    class _LiveAuditFakeProvider:
+        def call(self, req: Any) -> LLMResponse:
+            payload = {
+                "is_suspect": True,
+                "vuln_class": "BOLA",
+                "title": "模型识别：/private/orders/{order_id} 疑似对象越权",
+                "reasoning_summary": (
+                    "routes.py 第 2 行处理函数未验证当前主体对 order_id 的所有权。"
+                ),
+                "unverified_boundaries": ["需动态确认前置鉴权拦截情况"],
+                "questions_for_human": ["请补充双主体 Token 验证越权访问"],
+            }
+            return LLMResponse(
+                content=json.dumps(payload, ensure_ascii=False),
+                prompt_tokens=90,
+                completion_tokens=32,
+                model=req.model,
+            )
+
+    app = create_app(tmp_path, audit_provider=_LiveAuditFakeProvider())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        launch_resp = client.post(
+            "/api/missions/launch",
+            headers=HEADERS,
+            json={
+                "mission_type": "source_audit",
+                "task_name": "live-src-audit",
+                "target_host": "127.0.0.1:8000",
+                "source_dir": str(src_dir),
+                "principals": ["user_a", "user_b"],
+            },
+        )
+        assert launch_resp.status_code == 200
+        launched = launch_resp.json()
+        tid = launched["task_id"]
+        job_id = launched["job"]["job_id"]
+
+        final_job = None
+        for _ in range(60):
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200
+            final_job = jr.json()
+            if final_job["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+                break
+            time.sleep(0.05)
+        assert final_job is not None and final_job["status"] == "COMPLETED"
+        assert final_job["result"]["audit_mode"] == "live"
+        assert final_job["result"]["findings_created"] == 1
+
+        findings = [
+            f for f in client.get("/api/findings").json()["findings"] if f["task_id"] == tid
+        ]
+        assert len(findings) == 1
+        assert findings[0]["status"] == "INDETERMINATE"
+        assert "模型识别" in findings[0]["title"]
+

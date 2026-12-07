@@ -252,7 +252,7 @@ _CANARY_ALPHA = st.text(
     alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",
     min_size=12,
     max_size=32,
-)
+).map(lambda s: f"cnry_{s}")
 
 
 @settings(max_examples=50)
