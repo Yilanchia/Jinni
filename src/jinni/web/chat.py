@@ -28,6 +28,7 @@ ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
         "export_finding",
         "create_task",
         "launch_mission",
+        "run_trial",
     }
 )
 ALLOWED_VIEWS: frozenset[str] = frozenset(
@@ -53,6 +54,7 @@ _CHAT_SYSTEM_PROMPT = (
     '"task_name": "<name>", "target_host": "<host>", "source_dir": "<optional path>", '
     '"principals": ["user_a", "user_b"], "shared_tenancy": "NO"|"UNKNOWN"|"YES", '
     '"program_name": "<name>", "authorized_by": "local-operator", "max_rps": 3.0}\n'
+    '   - "run_trial": params={"task_id": "<task_id>", "scheme": "https"|"http"}\n'
     "当用户提出一个授权目标域名或本地代码库并希望自动建项托管挖掘时，请生成清晰的"
     "《立项与托管计划单》并附带一张 `launch_mission` 动作卡供用户点击确认"
     "（不要声称已经开始发包）。\n"
@@ -243,6 +245,7 @@ def build_chat_context(
                 "budget": budget_summary,
                 "endpoint_total": endpoint_total,
                 "endpoints_sample": endpoints,
+                "has_auth_file": (db_path.parent / "auth" / f"{active_tid}.toml").is_file(),
             }
             if active_task is not None
             else None
@@ -290,6 +293,12 @@ def sanitize_actions(
             if not tid:
                 continue
             params["task_id"] = tid
+        elif atype == "run_trial":
+            tid = str(raw_params.get("task_id") or "").strip()[:64]
+            scheme = str(raw_params.get("scheme") or "https").strip().lower()
+            if not tid or scheme not in ("https", "http"):
+                continue
+            params.update({"task_id": tid, "scheme": scheme})
         elif atype == "export_finding":
             tid = str(raw_params.get("task_id") or "").strip()[:64]
             fid = str(raw_params.get("finding_id") or "").strip()[:64]
@@ -569,6 +578,74 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
                     "label": "打开「SRC 引导向导」",
                     "params": {"view": "wizard"},
                 }
+            ],
+            "mode": "offline",
+        }
+
+    if any(
+        kw in q
+        for kw in ("就绪", "试跑", "托管挖掘", "开始挖掘", "开挖", "readiness", "run_trial")
+    ):
+        if active is None or tid is None:
+            return {
+                "reply": (
+                    "当前尚无任务可供就绪检查。请先在「SRC 引导向导」创建授权任务，"
+                    "或直接在对话中告诉我目标域名/本地代码库路径由我生成立项计划。"
+                ),
+                "suggested_actions": [
+                    {
+                        "type": "switch_view",
+                        "label": "前往「SRC 引导向导」",
+                        "params": {"view": "wizard"},
+                    }
+                ],
+                "mode": "offline",
+            }
+        has_auth = bool(active.get("has_auth_file"))
+        ep_total = int(active.get("endpoint_total", 0) or 0)
+        missing: list[str] = []
+        if not has_auth:
+            missing.append("书面授权凭据档（请在向导 Step 1 生成）")
+        if ep_total <= 0:
+            missing.append("端点资产（请导入 HAR/OpenAPI/Recon/源码）")
+        if not missing:
+            return {
+                "reply": (
+                    f"任务 **{active['name']}**（`{tid}`）基础材料已就绪：\n"
+                    f"- 书面授权凭据档：已配置 · 纳管端点数：**{ep_total}**\n"
+                    "- 点击下方按钮将先经后端与网关自检（含 `gateway_url` 校验），"
+                    "通过后即入队执行托管试跑。"
+                ),
+                "suggested_actions": [
+                    {
+                        "type": "run_trial",
+                        "label": "启动 Web/API 托管挖掘",
+                        "params": {"task_id": tid, "scheme": "https"},
+                    },
+                    {
+                        "type": "switch_view",
+                        "label": "前往任务与作业中心",
+                        "params": {"view": "overview"},
+                    },
+                ],
+                "mode": "offline",
+            }
+        return {
+            "reply": (
+                f"任务 **{active['name']}**（`{tid}`）尚未满足试跑条件，还缺少：\n"
+                + "\n".join(f"- {item}" for item in missing)
+            ),
+            "suggested_actions": [
+                {
+                    "type": "switch_view",
+                    "label": "前往「SRC 引导向导」补齐",
+                    "params": {"view": "wizard"},
+                },
+                {
+                    "type": "switch_view",
+                    "label": "前往「任务与账本」导入资产",
+                    "params": {"view": "overview"},
+                },
             ],
             "mode": "offline",
         }

@@ -120,6 +120,36 @@ function renderOverview(data) {
     top.append(el("h3", task.name, "card-title"), badge(task.state));
     card.append(top, el("p", task.task_id, "mono-id"));
 
+    const taskActions = el("div", null, "actions");
+    const checkBtn = el("button", "检查就绪状态", "btn btn-sm");
+    checkBtn.type = "button";
+    checkBtn.addEventListener("click", () =>
+      action(
+        checkBtn,
+        () => api(`/api/tasks/${encodeURIComponent(task.task_id)}/readiness`),
+        (r) => {
+          const msg = r.ready
+            ? `任务 ${task.task_id} 已就绪（端点数 ${r.endpoint_count} · 限速 ${r.max_rps} RPS）`
+            : `尚未就绪：${(r.missing_items || []).join("；")}`;
+          notice(msg, !r.ready);
+        }
+      )
+    );
+    const trialBtn = el("button", "启动托管试跑", "btn btn-sm");
+    trialBtn.type = "button";
+    trialBtn.addEventListener("click", () =>
+      action(
+        trialBtn,
+        () => api(`/api/tasks/${encodeURIComponent(task.task_id)}/run-trial`, "POST", "{}"),
+        (res) => {
+          notice(`已入队 Web/API 托管试跑作业 ${res.job ? res.job.job_id : ""}`);
+          switchView("overview");
+        }
+      )
+    );
+    taskActions.append(checkBtn, trialBtn);
+    card.append(taskActions);
+
     for (const b of data.budgets.filter((item) => item.task_id === task.task_id)) {
       const block = el("div", null, "budget-block");
       block.append(el("div", `${b.level} · ${b.owner_id}`, "budget-owner"));
@@ -501,7 +531,7 @@ function renderEval(data) {
 }
 
 async function refresh() {
-  const [overview, findings, inbox, evaluation, status] = await Promise.all([
+  const [overview, findings, inbox, evaluation, status, jobsData] = await Promise.all([
     api("/api/overview"),
     api("/api/findings"),
     api("/api/inbox"),
@@ -512,16 +542,76 @@ async function refresh() {
       vault_enabled: false,
       vault_principals: [],
     })),
+    api("/api/jobs").catch(() => ({ jobs: [] })),
   ]);
   runtimeStatus = status;
   records = findings.findings;
   renderOverview(overview);
+  renderJobsPanel(jobsData.jobs || []);
   renderFindings();
   renderInbox(inbox);
   renderEval(evaluation);
   updateCounts(overview, inbox, evaluation);
   renderRuntimeAndSelectors(overview);
   await loadChatHistory();
+}
+
+function formatJobResultSummary(result) {
+  if (!result || typeof result !== "object") return "";
+  if (result.trial_status !== undefined) {
+    return (
+      `\n试跑状态: ${result.trial_status} · 生成线索: ${result.findings_created ?? 0}` +
+      ` · LLM: ${result.llm_calls ?? 0} · HTTP: ${result.http_requests ?? 0}` +
+      ` · 模式: ${result.audit_mode || "fake"}`
+    );
+  }
+  return (
+    `\n已索引端点: ${result.endpoints_indexed ?? 0} · 提取路由: ${result.routes_extracted ?? 0} · 缺鉴权线索: ${result.missing_auth_hints ?? 0}` +
+    `\n候选审计: ${result.candidates_analyzed ?? 0} · 生成线索: ${result.findings_created ?? 0} · 模式: ${result.audit_mode || "offline"}`
+  );
+}
+
+function renderJobsPanel(jobs) {
+  const panel = $("jobs-panel");
+  if (!panel) return;
+  panel.replaceChildren();
+  if (!jobs.length) {
+    empty(panel, "暂无后台托管作业；可通过智能体对话或任务卡片启动。");
+    return;
+  }
+  for (const job of jobs) {
+    const card = el("article", null, "panel-card job-card");
+    const top = el("div", null, "card-top");
+    top.append(
+      el("span", `${job.job_id} · ${job.task_id} · ${job.kind}`, "mono-meta"),
+      badge(job.status)
+    );
+    const bar = el("progress");
+    bar.className = "job-progress";
+    bar.max = 100;
+    bar.value = job.progress || 0;
+    const msg = `${job.stage || "queued"} (${job.progress || 0}%) · ${job.message || ""}` + formatJobResultSummary(job.result);
+    const msgNode = el("p", msg, "chat-text");
+    const row = el("div", null, "actions");
+    if (job.status === "QUEUED" || job.status === "RUNNING") {
+      const cancelBtn = el("button", "取消作业", "btn btn-sm");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", () =>
+        action(
+          cancelBtn,
+          () => api(`/api/jobs/${encodeURIComponent(job.job_id)}/cancel`, "POST", "{}"),
+          () => notice(`已发送取消信号：${job.job_id}`)
+        )
+      );
+      row.append(cancelBtn);
+    }
+    const findingsBtn = el("button", "查看发现结论", "btn btn-sm");
+    findingsBtn.type = "button";
+    findingsBtn.addEventListener("click", () => switchView("findings"));
+    row.append(findingsBtn);
+    card.append(top, bar, msgNode, row);
+    panel.append(card);
+  }
 }
 
 function renderRuntimeAndSelectors(overview) {
@@ -670,6 +760,74 @@ function executeChatAction(btn, act) {
   }
   if (act.type === "launch_mission") {
     launchManagedMission(btn, params);
+    return;
+  }
+  if (act.type === "run_trial" && params.task_id) {
+    runManagedTrialFromChat(btn, params);
+  }
+}
+
+async function trackJobInChat(container, job, taskId) {
+  if (!container || !job) {
+    await refresh();
+    notice(`已提交后台托管作业 (${taskId})`);
+    return;
+  }
+
+  const card = el("div", null, "chat-bubble assistant job-card");
+  const top = el("div", null, "card-top");
+  const statusBadge = badge(job.status);
+  top.append(statusBadge, el("span", `${job.job_id} · ${taskId}`, "mono-meta"));
+  const msgNode = el("p", job.message || "作业已入队", "chat-text");
+  const bar = el("progress");
+  bar.className = "job-progress";
+  bar.max = 100;
+  bar.value = job.progress || 0;
+
+  const actionsRow = el("div", null, "chat-actions");
+  const cancelBtn = el("button", "取消作业", "btn btn-sm");
+  cancelBtn.type = "button";
+  cancelBtn.addEventListener("click", async () => {
+    cancelBtn.disabled = true;
+    try {
+      await api(`/api/jobs/${encodeURIComponent(job.job_id)}/cancel`, "POST", "{}");
+    } catch (err) {
+      notice(err.message, true);
+    }
+  });
+  const viewBtn = el("button", "查看任务与账本", "btn btn-sm");
+  viewBtn.type = "button";
+  viewBtn.addEventListener("click", () => switchView("overview"));
+  const findingsBtn = el("button", "查看发现结论", "btn btn-sm");
+  findingsBtn.type = "button";
+  findingsBtn.addEventListener("click", () => switchView("findings"));
+  actionsRow.append(cancelBtn, viewBtn, findingsBtn);
+
+  card.append(top, msgNode, bar, actionsRow);
+  container.append(card);
+  container.scrollTop = container.scrollHeight;
+
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 400));
+    let cur;
+    try {
+      cur = await api(`/api/jobs/${encodeURIComponent(job.job_id)}`);
+    } catch {
+      return;
+    }
+    statusBadge.textContent = cur.status;
+    statusBadge.className = "badge " + cur.status;
+    bar.value = cur.progress || 0;
+    msgNode.textContent =
+      `${cur.stage} (${cur.progress || 0}%) · ${cur.message || ""}` +
+      formatJobResultSummary(cur.result);
+    if (["COMPLETED", "FAILED", "CANCELLED"].includes(cur.status)) {
+      cancelBtn.disabled = true;
+      await refresh();
+      if ($("chat-task-select")) $("chat-task-select").value = taskId;
+      notice(`托管作业 ${cur.job_id} 状态: ${cur.status}`);
+      return;
+    }
   }
 }
 
@@ -679,74 +837,24 @@ async function launchManagedMission(btn, params) {
   notice("正在自动建项并提交后台托管作业…");
   try {
     const res = await api("/api/missions/launch", "POST", JSON.stringify(params));
-    const job = res.job;
-    if (!container || !job) {
-      await refresh();
-      notice(`已建项并启动托管作业 (${res.task_id})`);
-      return;
-    }
+    await trackJobInChat(container, res.job, res.task_id);
+  } catch (e) {
+    notice(e.message, true);
+    btn.disabled = false;
+  }
+}
 
-    const card = el("div", null, "chat-bubble assistant job-card");
-    const top = el("div", null, "card-top");
-    const statusBadge = badge(job.status);
-    top.append(statusBadge, el("span", `${job.job_id} · ${res.task_id}`, "mono-meta"));
-    const msgNode = el("p", job.message || "作业已入队", "chat-text");
-    const bar = el("progress");
-    bar.className = "job-progress";
-    bar.max = 100;
-    bar.value = job.progress || 0;
-
-    const actionsRow = el("div", null, "chat-actions");
-    const cancelBtn = el("button", "取消作业", "btn btn-sm");
-    cancelBtn.type = "button";
-    cancelBtn.addEventListener("click", async () => {
-      cancelBtn.disabled = true;
-      try {
-        await api(`/api/jobs/${encodeURIComponent(job.job_id)}/cancel`, "POST", "{}");
-      } catch (err) {
-        notice(err.message, true);
-      }
-    });
-    const viewBtn = el("button", "查看任务与账本", "btn btn-sm");
-    viewBtn.type = "button";
-    viewBtn.addEventListener("click", () => switchView("overview"));
-    const findingsBtn = el("button", "查看发现结论", "btn btn-sm");
-    findingsBtn.type = "button";
-    findingsBtn.addEventListener("click", () => switchView("findings"));
-    actionsRow.append(cancelBtn, viewBtn, findingsBtn);
-
-    card.append(top, msgNode, bar, actionsRow);
-    container.append(card);
-    container.scrollTop = container.scrollHeight;
-
-    const poll = async () => {
-      for (let i = 0; i < 60; i++) {
-        await new Promise((r) => setTimeout(r, 400));
-        let cur;
-        try {
-          cur = await api(`/api/jobs/${encodeURIComponent(job.job_id)}`);
-        } catch {
-          return;
-        }
-        statusBadge.textContent = cur.status;
-        statusBadge.className = "badge " + cur.status;
-        bar.value = cur.progress || 0;
-        let summaryText = `${cur.stage} (${cur.progress || 0}%) · ${cur.message || ""}`;
-        if (cur.result && typeof cur.result === "object") {
-          summaryText += `\n已索引端点: ${cur.result.endpoints_indexed ?? 0} · 提取路由: ${cur.result.routes_extracted ?? 0} · 缺鉴权线索: ${cur.result.missing_auth_hints ?? 0}`;
-          summaryText += `\n候选审计: ${cur.result.candidates_analyzed ?? 0} · 生成线索: ${cur.result.findings_created ?? 0} · 模式: ${cur.result.audit_mode || "offline"}`;
-        }
-        msgNode.textContent = summaryText;
-        if (["COMPLETED", "FAILED", "CANCELLED"].includes(cur.status)) {
-          cancelBtn.disabled = true;
-          await refresh();
-          if ($("chat-task-select")) $("chat-task-select").value = res.task_id;
-          notice(`托管作业 ${cur.job_id} 状态: ${cur.status}`);
-          return;
-        }
-      }
-    };
-    await poll();
+async function runManagedTrialFromChat(btn, params) {
+  const container = $("chat-messages");
+  btn.disabled = true;
+  notice("正在自检授权与网关并入队 Web/API 托管试跑…");
+  try {
+    const res = await api(
+      `/api/tasks/${encodeURIComponent(params.task_id)}/run-trial`,
+      "POST",
+      JSON.stringify({ scheme: params.scheme || "https" })
+    );
+    await trackJobInChat(container, res.job, res.task_id);
   } catch (e) {
     notice(e.message, true);
     btn.disabled = false;

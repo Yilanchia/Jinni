@@ -32,6 +32,7 @@ from jinni.kernel.orchestrator import register_artifact
 from jinni.kernel.resolution import UNRESOLVED_INTENT, resolve_finding
 from jinni.kernel.source_worker import run_source_audit_mission
 from jinni.kernel.supervisor import list_resumable_hypotheses
+from jinni.kernel.trial import run_authorized_trial
 from jinni.ledger import budget
 from jinni.ledger.budget import BudgetLevel
 from jinni.ledger.cas import Cas
@@ -81,6 +82,7 @@ def create_app(
     vault_paths: tuple[Path | str, Path | str] | None = None,
     chat_provider: Any = None,
     audit_provider: Any = None,
+    trial_runner: Callable[..., dict[str, Any]] | None = None,
 ) -> FastAPI:
     root = Path(data_dir)
     db = root / "jinni.db"
@@ -1342,5 +1344,203 @@ def create_app(
                 400, "Failed to launch mission; check scope and directory"
             ) from None
         return checked(res)
+
+    def compute_readiness(task_id: str) -> dict[str, Any]:
+        task_row = read_one(
+            db,
+            "SELECT name, state, scope_json, config_json FROM tasks WHERE task_id=?",
+            (task_id,),
+        )
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        scope = ScopeConfig.model_validate_json(str(task_row["scope_json"]))
+
+        auth_file = root / "auth" / f"{task_id}.toml"
+        has_auth_file = False
+        program_name = ""
+        max_rps = 0.0
+        if auth_file.is_file():
+            try:
+                auth_cfg = require_authorized_scope(auth_file, scope)
+                has_auth_file = True
+                program_name = auth_cfg.program_name
+                max_rps = float(auth_cfg.max_rps)
+            except (OSError, ValueError, KeyError, TypeError, JinniError):
+                has_auth_file = False
+
+        ep_row = read_one(
+            db,
+            "SELECT COUNT(*) FROM ekg_nodes WHERE task_id=? AND type='Endpoint'",
+            (task_id,),
+        )
+        endpoint_count = int(ep_row[0]) if ep_row is not None else 0
+        has_assets = endpoint_count > 0
+
+        principals: list[str] = []
+        try:
+            parsed_cfg = json.loads(str(task_row["config_json"] or "{}"))
+            p_cfg = parsed_cfg.get("principals") if isinstance(parsed_cfg, dict) else None
+            if isinstance(p_cfg, dict):
+                principals = [
+                    str(item.get("principal") or "")
+                    for item in (p_cfg.get("principals") or [])
+                    if isinstance(item, dict) and item.get("principal")
+                ]
+        except ValueError:
+            principals = []
+        has_principals = len(principals) > 0
+
+        vault_principals: list[str] = []
+        if vault_paths is not None:
+            v_file, k_file = Path(vault_paths[0]), Path(vault_paths[1])
+            if v_file.is_file() and k_file.is_file():
+                try:
+                    vault_principals = list(SessionVault(v_file, k_file).list_principals())
+                except JinniError:
+                    vault_principals = []
+        has_vault_credentials = bool(vault_principals)
+
+        gateway_configured = trial_runner is not None or (
+            runtime_config is not None and bool(runtime_config.gateway_url)
+        )
+
+        missing_items: list[str] = []
+        if not has_auth_file:
+            missing_items.append("未生成书面授权凭据档")
+        if not has_assets:
+            missing_items.append("尚未导入任何端点资产（HAR/OpenAPI/Recon/源码）")
+        if not gateway_configured:
+            missing_items.append(
+                "未配置出站代理 gateway_url（请通过 jinni start / jinni.toml 配置）"
+            )
+
+        warnings: list[str] = []
+        if not has_principals:
+            warnings.append("未配置多主体角色矩阵（仅适用 anon 未授权探测）")
+        if not has_vault_credentials:
+            warnings.append("SessionVault 暂无主体凭据（若需越权回放请在向导第 2 步录入）")
+
+        return {
+            "task_id": task_id,
+            "task_name": str(task_row["name"]),
+            "task_state": str(task_row["state"]),
+            "ready": has_auth_file and has_assets and gateway_configured,
+            "has_auth_file": has_auth_file,
+            "program_name": program_name,
+            "max_rps": max_rps,
+            "endpoint_count": endpoint_count,
+            "has_assets": has_assets,
+            "principals": principals,
+            "has_principals": has_principals,
+            "vault_principals": vault_principals,
+            "has_vault_credentials": has_vault_credentials,
+            "gateway_configured": gateway_configured,
+            "missing_items": missing_items,
+            "warnings": warnings,
+        }
+
+    @app.get("/api/tasks/{task_id}/readiness")
+    def task_readiness(task_id: str) -> Response:
+        return checked(compute_readiness(task_id))
+
+    @app.post("/api/tasks/{task_id}/run-trial")
+    async def run_trial_job_route(task_id: str, request: Request) -> Response:
+        readiness = compute_readiness(task_id)
+        if not readiness["ready"]:
+            raise HTTPException(
+                400,
+                "任务尚未满足托管试跑条件：" + "；".join(readiness["missing_items"]),
+            )
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("run-trial payload too large")
+            body = json.loads(raw) if raw.strip() else {}
+            if not isinstance(body, dict):
+                raise ValueError("run-trial payload must be an object")
+            scheme = str(body.get("scheme") or "https").strip().lower()
+            if scheme not in ("https", "http"):
+                raise ValueError("scheme must be https or http")
+            default_mode = (
+                "live"
+                if (
+                    runtime_config is not None
+                    and runtime_config.llm.mode == "openai_compatible"
+                    and bool(runtime_config.llm.worker.api_key)
+                )
+                else "fake"
+            )
+            llm_mode = str(body.get("llm_mode") or default_mode).strip().lower()
+            if llm_mode not in ("live", "fake"):
+                raise ValueError("llm_mode must be live or fake")
+            scan(body)
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "Invalid run-trial parameters") from None
+
+        auth_file = root / "auth" / f"{task_id}.toml"
+
+        def _run_trial_job(handle: JobHandle) -> dict[str, Any]:
+            handle.update("trial_precheck", 20, "校验授权范围、主机基线与出站网关")
+            handle.check_cancelled()
+            handle.update(
+                "trial_execute", 55, f"执行授权 Web/API 托管挖掘（{scheme} / {llm_mode}）"
+            )
+            if trial_runner is not None:
+                trial_res = trial_runner(task_id, auth_file, scheme=scheme, llm_mode=llm_mode)
+            else:
+                assert runtime_config is not None
+                trial_res = run_authorized_trial(
+                    runtime_config,
+                    task_id,
+                    auth_file,
+                    thresholds_path=thresholds_path or RESOURCES / "thresholds.toml",
+                    llm_mode=llm_mode,
+                    scheme=scheme,
+                )
+            handle.check_cancelled()
+
+            run_part = trial_res.get("run_result")
+            raw_fids = (
+                run_part.get("finding_ids")
+                if isinstance(run_part, dict)
+                else trial_res.get("finding_ids")
+            )
+            finding_ids = [str(f) for f in raw_fids] if isinstance(raw_fids, list) else []
+            llm_calls = int(trial_res.get("llm_calls", 0) or 0)
+            http_requests = int(trial_res.get("http_requests", 0) or 0)
+            trial_status = str(trial_res.get("status") or "completed")
+
+            summary = {
+                "task_id": task_id,
+                "trial_status": trial_status,
+                "findings_created": len(finding_ids),
+                "finding_ids": finding_ids,
+                "llm_calls": llm_calls,
+                "http_requests": http_requests,
+                "audit_mode": llm_mode,
+            }
+            scan(summary)
+            ts_end = SystemClock().now_ms()
+            encoded = json.dumps(summary, ensure_ascii=False, sort_keys=True)
+            with actions, Writer(db) as writer:
+                writer.run(
+                    lambda conn: conn.execute(
+                        "INSERT INTO events(task_id,ts,kind,ref_id,payload) VALUES (?,?,?,?,?)",
+                        (task_id, ts_end, "TRIAL_JOB_SUMMARY", task_id, encoded),
+                    ),
+                    name="trial_job_summary",
+                )
+            handle.update("done", 95, "授权托管试跑完成")
+            return summary
+
+        job = job_manager.submit(task_id, "webapi_trial", _run_trial_job)
+        return checked(
+            {
+                "status": "launched",
+                "task_id": task_id,
+                "job": job,
+                "readiness": readiness,
+            }
+        )
 
     return app

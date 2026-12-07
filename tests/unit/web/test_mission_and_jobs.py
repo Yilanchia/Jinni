@@ -255,3 +255,162 @@ def test_launch_mission_with_live_audit_provider(tmp_path: Path) -> None:
         assert findings[0]["status"] == "INDETERMINATE"
         assert "模型识别" in findings[0]["title"]
 
+
+def test_task_readiness_and_run_trial_job_lifecycle(tmp_path: Path) -> None:
+    src_dir = tmp_path / "svc"
+    src_dir.mkdir()
+    (src_dir / "app.py").write_text(
+        "@app.get('/api/v1/orders/{order_id}')\n"
+        "def read_order(order_id: str):\n"
+        "    return {'order_id': order_id, 'phone': '13800000001'}\n",
+        encoding="utf-8",
+    )
+    calls: list[dict[str, Any]] = []
+
+    def fake_trial_runner(
+        task_id: str, auth_file: Path, *, scheme: str, llm_mode: str
+    ) -> dict[str, Any]:
+        calls.append(
+            {
+                "task_id": task_id,
+                "auth_exists": auth_file.is_file(),
+                "scheme": scheme,
+                "llm_mode": llm_mode,
+            }
+        )
+        return {
+            "status": "completed",
+            "llm_calls": 2,
+            "http_requests": 4,
+            "run_result": {"finding_ids": ["fnd_mock_001"]},
+        }
+
+    app = create_app(tmp_path, trial_runner=fake_trial_runner)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        # 1. Fresh task without auth file & assets -> readiness False & run-trial rejected (400)
+        created = client.post(
+            "/api/tasks",
+            headers=HEADERS,
+            json={"name": "webapi-target", "allowed_hosts": ["api.example.com"]},
+        )
+        assert created.status_code == 200
+        tid = created.json()["task_id"]
+
+        r0 = client.get(f"/api/tasks/{tid}/readiness")
+        assert r0.status_code == 200
+        r0_data = r0.json()
+        assert r0_data["ready"] is False
+        assert any("授权" in item for item in r0_data["missing_items"])
+        assert any("端点资产" in item for item in r0_data["missing_items"])
+
+        bad_run = client.post(f"/api/tasks/{tid}/run-trial", headers=HEADERS, json={})
+        assert bad_run.status_code == 400
+
+        # 2. Configure authorization + import source routes -> readiness True & run-trial executes
+        auth_resp = client.post(
+            f"/api/tasks/{tid}/authorize",
+            headers=HEADERS,
+            json={
+                "program_name": "acme-src",
+                "authorized_by": "sec@acme.test",
+                "valid_days": 7,
+                "max_rps": 2.0,
+            },
+        )
+        assert auth_resp.status_code == 200
+
+        imp_resp = client.post(
+            f"/api/tasks/{tid}/import-source",
+            headers=HEADERS,
+            json={"source_dir": str(src_dir), "host": "api.example.com"},
+        )
+        assert imp_resp.status_code == 200
+        assert imp_resp.json()["routes_extracted"] == 1
+
+        r1 = client.get(f"/api/tasks/{tid}/readiness")
+        assert r1.status_code == 200
+        assert r1.json()["ready"] is True
+        assert r1.json()["endpoint_count"] == 1
+
+        run_resp = client.post(
+            f"/api/tasks/{tid}/run-trial",
+            headers=HEADERS,
+            json={"scheme": "https", "llm_mode": "fake"},
+        )
+        assert run_resp.status_code == 200
+        job_id = run_resp.json()["job"]["job_id"]
+
+        final_job = None
+        for _ in range(60):
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200
+            final_job = jr.json()
+            if final_job["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None and final_job["status"] == "COMPLETED"
+        assert final_job["result"]["findings_created"] == 1
+        assert final_job["result"]["llm_calls"] == 2
+        assert final_job["result"]["http_requests"] == 4
+        assert len(calls) == 1 and calls[0]["auth_exists"] is True
+
+        ev = read_one(
+            tmp_path / "jinni.db",
+            "SELECT kind FROM events WHERE task_id=? AND kind='TRIAL_JOB_SUMMARY'",
+            (tid,),
+        )
+        assert ev is not None
+
+
+def test_chat_proposes_run_trial_and_ui_jobs_panel_safety(tmp_path: Path) -> None:
+    cleaned = sanitize_actions(
+        [
+            {
+                "type": "run_trial",
+                "label": "合法试跑",
+                "params": {"task_id": "tsk_123", "scheme": "http"},
+            },
+            {
+                "type": "run_trial",
+                "label": "非法协议",
+                "params": {"task_id": "tsk_123", "scheme": "ftp"},
+            },
+        ]
+    )
+    assert len(cleaned) == 1
+    assert cleaned[0]["params"] == {"task_id": "tsk_123", "scheme": "http"}
+
+    range_dir = Path(__file__).resolve().parents[3] / "docker" / "range"
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        launched = client.post(
+            "/api/missions/launch",
+            headers=HEADERS,
+            json={
+                "mission_type": "webapi_src",
+                "task_name": "chat-readiness-test",
+                "target_host": "127.0.0.1:8000",
+                "source_dir": str(range_dir),
+            },
+        ).json()
+        tid = launched["task_id"]
+
+        chat_resp = client.post(
+            "/api/chat",
+            headers=HEADERS,
+            json={"task_id": tid, "message": "检查就绪状态并启动托管试跑"},
+        )
+        assert chat_resp.status_code == 200
+        acts = chat_resp.json()["suggested_actions"]
+        run_acts = [a for a in acts if a["type"] == "run_trial"]
+        assert len(run_acts) == 1
+        assert run_acts[0]["params"]["task_id"] == tid
+
+    html_src = (STATIC / "index.html").read_text(encoding="utf-8")
+    js_src = (STATIC / "workbench.js").read_text(encoding="utf-8")
+    assert 'id="jobs-panel"' in html_src
+    assert "innerHTML" not in js_src
+    assert "outerHTML" not in js_src
+    assert "insertAdjacentHTML" not in js_src
+
+
