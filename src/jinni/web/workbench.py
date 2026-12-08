@@ -1269,6 +1269,8 @@ def create_app(
                     "findings_created": 0,
                     "finding_ids": [],
                     "audit_mode": "none",
+                    "agent_turns": 0,
+                    "tool_calls": 0,
                 }
                 if source_dir:
                     audit_summary = run_source_audit_mission(
@@ -1307,6 +1309,8 @@ def create_app(
                     "findings_created": audit_summary["findings_created"],
                     "finding_ids": audit_summary["finding_ids"],
                     "audit_mode": audit_summary["audit_mode"],
+                    "agent_turns": audit_summary.get("agent_turns", 0),
+                    "tool_calls": audit_summary.get("tool_calls", 0),
                     "eval_passed": eval_passed,
                     "next_state": next_state,
                 }

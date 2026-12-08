@@ -10,6 +10,7 @@ let previousFocus = null;
 let sliceRequest = 0;
 let runtimeStatus = { mode: "isolated", llm_ready: false, vault_enabled: false, vault_principals: [] };
 let chatTurns = [];
+let jobsPollTimer = null;
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -565,13 +566,47 @@ function formatJobResultSummary(result) {
       ` · 模式: ${result.audit_mode || "fake"}`
     );
   }
+  const reactPart =
+    Number(result.agent_turns || 0) > 0
+      ? ` · 自主轮次: ${result.agent_turns} · 工具调用: ${result.tool_calls ?? 0}`
+      : "";
   return (
     `\n已索引端点: ${result.endpoints_indexed ?? 0} · 提取路由: ${result.routes_extracted ?? 0} · 缺鉴权线索: ${result.missing_auth_hints ?? 0}` +
-    `\n候选审计: ${result.candidates_analyzed ?? 0} · 生成线索: ${result.findings_created ?? 0} · 模式: ${result.audit_mode || "offline"}`
+    `\n候选审计: ${result.candidates_analyzed ?? 0} · 生成线索: ${result.findings_created ?? 0} · 模式: ${result.audit_mode || "offline"}${reactPart}`
   );
 }
 
+function scheduleJobsAutoRefresh(jobs) {
+  const hasActive = (jobs || []).some((j) => j.status === "QUEUED" || j.status === "RUNNING");
+  if (hasActive && jobsPollTimer === null) {
+    jobsPollTimer = window.setInterval(async () => {
+      try {
+        const res = await api("/api/jobs");
+        const nextJobs = res.jobs || [];
+        renderJobsPanel(nextJobs);
+        const stillActive = nextJobs.some(
+          (j) => j.status === "QUEUED" || j.status === "RUNNING"
+        );
+        if (!stillActive) {
+          window.clearInterval(jobsPollTimer);
+          jobsPollTimer = null;
+          await refresh();
+        }
+      } catch {
+        if (jobsPollTimer !== null) {
+          window.clearInterval(jobsPollTimer);
+          jobsPollTimer = null;
+        }
+      }
+    }, 1500);
+  } else if (!hasActive && jobsPollTimer !== null) {
+    window.clearInterval(jobsPollTimer);
+    jobsPollTimer = null;
+  }
+}
+
 function renderJobsPanel(jobs) {
+  scheduleJobsAutoRefresh(jobs);
   const panel = $("jobs-panel");
   if (!panel) return;
   panel.replaceChildren();

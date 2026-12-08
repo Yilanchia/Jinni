@@ -409,8 +409,110 @@ def test_chat_proposes_run_trial_and_ui_jobs_panel_safety(tmp_path: Path) -> Non
     html_src = (STATIC / "index.html").read_text(encoding="utf-8")
     js_src = (STATIC / "workbench.js").read_text(encoding="utf-8")
     assert 'id="jobs-panel"' in html_src
+    assert "scheduleJobsAutoRefresh" in js_src
     assert "innerHTML" not in js_src
     assert "outerHTML" not in js_src
     assert "insertAdjacentHTML" not in js_src
+
+
+def test_launch_mission_autonomous_react_agent_end_to_end(tmp_path: Path) -> None:
+    src_dir = tmp_path / "svc_react"
+    src_dir.mkdir()
+    (src_dir / "service.py").write_text(
+        "def assert_owner(owner, user):\n    return owner == user\n", encoding="utf-8"
+    )
+    (src_dir / "api.py").write_text(
+        "@app.get('/v1/accounts/{account_id}')\n"
+        "def read_account(account_id: str):\n"
+        "    return {'account_id': account_id, 'iban': 'DE89370400440532013000'}\n",
+        encoding="utf-8",
+    )
+
+    class _MultiTurnAuditProvider:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def call(self, req: Any) -> LLMResponse:
+            self.step += 1
+            if self.step == 1:
+                body = {
+                    "thought": "先查看服务层辅助文件结构",
+                    "action": "get_file_summary",
+                    "args": {"rel_path": "service.py"},
+                }
+            else:
+                body = {
+                    "thought": "确认 api.py 未调用 assert_owner，收敛输出候选线索",
+                    "action": "finish",
+                    "summary": "发现 /v1/accounts/{id} 未见属主与认证校验。",
+                    "findings": [
+                        {
+                            "method": "GET",
+                            "path_template": "/v1/accounts/{id}",
+                            "rel_path": "api.py",
+                            "line": 2,
+                            "vuln_class": "BOLA",
+                            "title": "ReAct 自主定位：/v1/accounts/{id} 疑似对象越权",
+                            "reasoning_summary": (
+                                "api.py:2 未见鉴权且 service.py 属主函数未被引用。"
+                            ),
+                            "unverified_boundaries": ["需动态确认前置鉴权拦截情况"],
+                            "questions_for_human": ["请补充双主体 Token 核实对象级访问隔离"],
+                        }
+                    ],
+                }
+            return LLMResponse(
+                content=json.dumps(body, ensure_ascii=False),
+                prompt_tokens=80,
+                completion_tokens=30,
+                model=req.model,
+            )
+
+    app = create_app(tmp_path, audit_provider=_MultiTurnAuditProvider())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        launch_resp = client.post(
+            "/api/missions/launch",
+            headers=HEADERS,
+            json={
+                "mission_type": "source_audit",
+                "task_name": "autonomous-react-e2e",
+                "target_host": "127.0.0.1:8000",
+                "source_dir": str(src_dir),
+            },
+        )
+        assert launch_resp.status_code == 200
+        launched = launch_resp.json()
+        tid = launched["task_id"]
+        job_id = launched["job"]["job_id"]
+
+        final_job = None
+        for _ in range(60):
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200
+            final_job = jr.json()
+            if final_job["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None and final_job["status"] == "COMPLETED"
+        assert final_job["result"]["audit_mode"] == "autonomous_live"
+        assert final_job["result"]["agent_turns"] == 2
+        assert final_job["result"]["tool_calls"] == 1
+        assert final_job["result"]["findings_created"] == 1
+
+        findings = [
+            f for f in client.get("/api/findings").json()["findings"] if f["task_id"] == tid
+        ]
+        assert len(findings) == 1
+        assert findings[0]["status"] == "INDETERMINATE"
+        assert "ReAct 自主定位" in findings[0]["title"]
+
+        steps = read_all(
+            tmp_path / "jinni.db",
+            "SELECT kind FROM events WHERE task_id=? AND kind='AGENT_STEP'",
+            (tid,),
+        )
+        assert len(steps) == 2
+
 
 

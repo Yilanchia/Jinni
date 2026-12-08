@@ -31,6 +31,7 @@ from jinni.contracts.finding import CostMetrics, FindingRecord
 from jinni.contracts.ledger import BudgetCharge
 from jinni.contracts.llm import LLMRouterError, LLMTransientError
 from jinni.graph.ptg import create_hypothesis, transition_hypothesis
+from jinni.kernel.agent_loop import run_autonomous_source_agent
 from jinni.ledger import budget
 from jinni.ledger.budget import BudgetLevel
 from jinni.ledger.errors import BudgetNotFound
@@ -331,6 +332,149 @@ def _normalize_str_list(raw: Any) -> list[str]:
     return out
 
 
+def _persist_indeterminate_finding(
+    db: Path,
+    *,
+    task_id: str,
+    ep_node_id: str,
+    canonical_target: str,
+    vuln_class: VulnClass,
+    title: str,
+    reasoning_summary: str,
+    unverified_boundaries: list[str],
+    questions_for_human: list[str],
+    detail: dict[str, Any],
+    llm_calls: int,
+    prompt_tokens: int,
+    completion_tokens: int,
+    all_canaries: tuple[str, ...],
+    clock: SystemClock,
+    idgen: UlidIdGen,
+) -> str | None:
+    boundaries = [_STATIC_BOUNDARY]
+    for b in unverified_boundaries:
+        s = str(b or "").strip()
+        if s and s != _STATIC_BOUNDARY and s not in boundaries:
+            boundaries.append(s)
+
+    questions = [str(q or "").strip() for q in questions_for_human if str(q or "").strip()]
+    if not questions:
+        questions = [
+            f"请确认 {canonical_target} 的鉴权与属主校验逻辑，并补充动态回放验证。"
+        ]
+
+    assert_no_credentials(title, canaries=all_canaries)
+    assert_no_credentials(reasoning_summary, canaries=all_canaries)
+    for item in boundaries:
+        assert_no_credentials(item, canaries=all_canaries)
+    for q in questions:
+        assert_no_credentials(q, canaries=all_canaries)
+
+    now = clock.now_ms()
+    fid = idgen.new_id("fnd")
+    hid = idgen.new_id("hyp")
+    record = FindingRecord(
+        finding_id=fid,
+        status=FindingStatus.INDETERMINATE,
+        title=title[:180],
+        vuln_class=vuln_class,
+        target=canonical_target,
+        evidence_chain=(),
+        reason_codes=(ReasonCode.MISSING_REPLAY,),
+        reasoning_summary=reasoning_summary[:1000],
+        unverified_boundaries=tuple(boundaries[:8]),
+        questions_for_human=tuple(questions[:6]),
+        cost_metrics=CostMetrics(
+            llm_calls=max(0, int(llm_calls)),
+            prompt_tokens=max(0, int(prompt_tokens)),
+            completion_tokens=max(0, int(completion_tokens)),
+            http_requests_sent=0,
+        ),
+    )
+    record_json = record.model_dump_json()
+    assert_no_credentials(record_json, canaries=all_canaries)
+
+    with Writer(db) as writer:
+
+        def _persist_txn(conn: Any) -> str | None:
+            inserted_hid = create_hypothesis(
+                conn,
+                hypothesis_id=hid,
+                task_id=task_id,
+                vuln_class=vuln_class,
+                target_endpoint_node=ep_node_id,
+                title=record.title,
+                detail=detail,
+                created_at=now,
+            )
+            if inserted_hid is None:
+                return None
+            transition_hypothesis(
+                conn,
+                hypothesis_id=inserted_hid,
+                to_status=HypothesisStatus.INVESTIGATING,
+                reason_code="SOURCE_AUDIT_START",
+                ts=now,
+            )
+            transition_hypothesis(
+                conn,
+                hypothesis_id=inserted_hid,
+                to_status=HypothesisStatus.INDETERMINATE,
+                reason_code=ReasonCode.MISSING_REPLAY,
+                ts=now,
+            )
+            conn.execute(
+                "INSERT INTO findings"
+                "(finding_id, task_id, hypothesis_id, status, record_json, created_at)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    fid,
+                    task_id,
+                    inserted_hid,
+                    FindingStatus.INDETERMINATE.value,
+                    record_json,
+                    now,
+                ),
+            )
+            return fid
+
+        return writer.run(_persist_txn, name="source_audit_persist_finding")
+
+
+def _match_raw_finding_endpoint(
+    endpoints: list[tuple[str, str]],
+    raw_item: dict[str, Any],
+    hints: Sequence[SourceRouteHint],
+    target_host: str,
+) -> tuple[str, str] | None:
+    method = str(raw_item.get("method") or "GET").strip().upper()
+    path_t = str(raw_item.get("path_template") or "").strip()
+    clean_host = target_host.strip().lower()
+    if path_t:
+        for key in (f"{method} {clean_host} {path_t}", f"{method} {clean_host}{path_t}"):
+            for node_id, canonical_key in endpoints:
+                if canonical_key == key:
+                    return node_id, canonical_key
+        prefix = f"{method} "
+        suffix = f" {path_t}"
+        for node_id, canonical_key in endpoints:
+            if canonical_key.startswith(prefix) and (
+                canonical_key.endswith(suffix) or canonical_key.endswith(path_t)
+            ):
+                return node_id, canonical_key
+        for node_id, canonical_key in endpoints:
+            if canonical_key.endswith(suffix) or canonical_key.endswith(path_t):
+                return node_id, canonical_key
+    rel_path = str(raw_item.get("rel_path") or "").strip().replace("\\", "/")
+    if rel_path:
+        for h in hints:
+            if h.rel_path == rel_path:
+                m = _match_endpoint_node(endpoints, h, target_host)
+                if m is not None:
+                    return m
+    return None
+
+
 def run_source_audit_mission(
     db_path: Path | str,
     *,
@@ -342,6 +486,8 @@ def run_source_audit_mission(
     provider_override: Any = None,
     canaries: Sequence[str] = (),
     max_candidates: int = 8,
+    autonomous: bool = True,
+    max_turns: int = 10,
     on_progress: Callable[[str, int, str], None] | None = None,
     check_cancelled: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
@@ -385,12 +531,105 @@ def run_source_audit_mission(
     prompt_tokens_total = 0
     completion_tokens_total = 0
     candidates_analyzed = 0
+    agent_turns = 0
+    tool_calls = 0
     finding_ids: list[str] = []
 
     clock = SystemClock()
     idgen = UlidIdGen(clock)
-    total = len(sorted_hints)
 
+    legacy_first: dict[str, Any] | None = None
+    if use_live and autonomous:
+        agent_res = run_autonomous_source_agent(
+            db,
+            task_id=task_id,
+            source_dir=source_dir,
+            target_host=target_host,
+            hints=all_hints,
+            runtime_config=runtime_config,
+            provider_override=provider_override,
+            canaries=all_canaries,
+            max_turns=max_turns,
+            max_findings=max_candidates,
+            on_progress=on_progress,
+            check_cancelled=check_cancelled,
+        )
+        llm_calls_total += int(agent_res["llm_calls"])
+        prompt_tokens_total += int(agent_res["prompt_tokens"])
+        completion_tokens_total += int(agent_res["completion_tokens"])
+        agent_turns = int(agent_res["agent_turns"])
+        tool_calls = int(agent_res["tool_calls"])
+
+        if agent_res["completed_autonomously"]:
+            raw_list = agent_res["raw_findings"]
+            for raw_item in raw_list:
+                matched = _match_raw_finding_endpoint(endpoints, raw_item, all_hints, target_host)
+                if matched is None:
+                    continue
+                ep_node_id, canonical_target = matched
+                vclass = _coerce_vuln_class(raw_item.get("vuln_class"))
+                method_s = str(raw_item.get("method") or "GET").strip().upper()
+                path_s = str(raw_item.get("path_template") or canonical_target).strip()
+                title = str(raw_item.get("title") or "").strip() or (
+                    f"[{vclass.value}] {method_s} {path_s} 自主源码调查疑似风险"
+                )
+                reasoning = (
+                    str(raw_item.get("reasoning_summary") or "").strip()
+                    or "自主 ReAct 源码调查识别到候选越权/未授权线索。"
+                )
+                created_fid = _persist_indeterminate_finding(
+                    db,
+                    task_id=task_id,
+                    ep_node_id=ep_node_id,
+                    canonical_target=canonical_target,
+                    vuln_class=vclass,
+                    title=title,
+                    reasoning_summary=reasoning,
+                    unverified_boundaries=_normalize_str_list(
+                        raw_item.get("unverified_boundaries")
+                    ),
+                    questions_for_human=_normalize_str_list(
+                        raw_item.get("questions_for_human")
+                    ),
+                    detail={
+                        "source": "autonomous_react_agent",
+                        "rel_path": str(raw_item.get("rel_path") or ""),
+                        "line": int(raw_item.get("line") or 1),
+                        "audit_mode": "autonomous_live",
+                        "agent_turns": agent_turns,
+                        "tool_calls": tool_calls,
+                    },
+                    llm_calls=llm_calls_total,
+                    prompt_tokens=prompt_tokens_total,
+                    completion_tokens=completion_tokens_total,
+                    all_canaries=all_canaries,
+                    clock=clock,
+                    idgen=idgen,
+                )
+                if created_fid is not None:
+                    finding_ids.append(created_fid)
+            return {
+                "files_indexed": l0.total_files,
+                "symbols_indexed": l0.total_symbols,
+                "candidates_analyzed": max(len(raw_list), tool_calls, 1),
+                "findings_created": len(finding_ids),
+                "finding_ids": finding_ids,
+                "audit_mode": "autonomous_live",
+                "agent_turns": agent_turns,
+                "tool_calls": tool_calls,
+                "agent_summary": agent_res.get("agent_summary", ""),
+                "llm_calls": llm_calls_total,
+                "prompt_tokens": prompt_tokens_total,
+                "completion_tokens": completion_tokens_total,
+            }
+
+        if agent_res["legacy_protocol"]:
+            legacy_first = agent_res["legacy_first_response"]
+        elif agent_res["used_fallback"]:
+            audit_mode = "offline_fallback"
+            use_live = False
+
+    total = len(sorted_hints)
     for idx, hint in enumerate(sorted_hints):
         _cancelled()
         pct = 40 + int(((idx + 1) / max(1, total)) * 48)
@@ -413,7 +652,13 @@ def run_source_audit_mission(
 
         candidates_analyzed += 1
 
-        if use_live:
+        if idx == 0 and legacy_first is not None:
+            analysis = legacy_first["parsed"]
+            calls = 1
+            p_tok = int(legacy_first["prompt_tokens"])
+            c_tok = int(legacy_first["completion_tokens"])
+            legacy_first = None
+        elif use_live:
             analysis, calls, p_tok, c_tok, fell_back = _analyze_with_llm(
                 db,
                 task_id=task_id,
@@ -441,121 +686,36 @@ def run_source_audit_mission(
         ep_node_id, canonical_target = matched
 
         vclass = _coerce_vuln_class(analysis.get("vuln_class"))
-        title = str(analysis.get("title") or "").strip()[:180]
-        if not title:
-            title = f"[{vclass.value}] {hint.method.upper()} {hint.path_template} 静态源码疑似风险"
-
-        reasoning = str(analysis.get("reasoning_summary") or "").strip()[:1000]
-        if not reasoning:
-            reasoning = f"静态源码审计在 {hint.rel_path}:{hint.line} 发现候选越权/未授权线索。"
-
-        boundaries = [_STATIC_BOUNDARY]
-        for b in _normalize_str_list(analysis.get("unverified_boundaries")):
-            if b != _STATIC_BOUNDARY:
-                boundaries.append(b)
-
-        questions = _normalize_str_list(analysis.get("questions_for_human"))
-        if not questions:
-            questions = [
-                f"请确认 {hint.method.upper()} {hint.path_template} 的鉴权与属主校验逻辑，"
-                "并补充动态回放验证。"
-            ]
-
-        assert_no_credentials(title, canaries=all_canaries)
-        assert_no_credentials(reasoning, canaries=all_canaries)
-        for item in boundaries:
-            assert_no_credentials(item, canaries=all_canaries)
-        for q in questions:
-            assert_no_credentials(q, canaries=all_canaries)
-
-        now = clock.now_ms()
-        fid = idgen.new_id("fnd")
-        hid = idgen.new_id("hyp")
-        record = FindingRecord(
-            finding_id=fid,
-            status=FindingStatus.INDETERMINATE,
-            title=title,
-            vuln_class=vclass,
-            target=canonical_target,
-            evidence_chain=(),
-            reason_codes=(ReasonCode.MISSING_REPLAY,),
-            reasoning_summary=reasoning,
-            unverified_boundaries=tuple(boundaries[:8]),
-            questions_for_human=tuple(questions[:6]),
-            cost_metrics=CostMetrics(
-                llm_calls=calls,
-                prompt_tokens=p_tok,
-                completion_tokens=c_tok,
-                http_requests_sent=0,
-            ),
+        title = str(analysis.get("title") or "").strip()[:180] or (
+            f"[{vclass.value}] {hint.method.upper()} {hint.path_template} 静态源码疑似风险"
         )
-        record_json = record.model_dump_json()
-        assert_no_credentials(record_json, canaries=all_canaries)
-
-        created_fid: str | None = None
-        with Writer(db) as writer:
-
-            def _persist_txn(
-                conn: Any,
-                *,
-                _hid: str = hid,
-                _fid: str = fid,
-                _vclass: VulnClass = vclass,
-                _ep_node_id: str = ep_node_id,
-                _title: str = title,
-                _hint: SourceRouteHint = hint,
-                _audit_mode: str = audit_mode,
-                _record_json: str = record_json,
-                _now: int = now,
-            ) -> str | None:
-                inserted_hid = create_hypothesis(
-                    conn,
-                    hypothesis_id=_hid,
-                    task_id=task_id,
-                    vuln_class=_vclass,
-                    target_endpoint_node=_ep_node_id,
-                    title=_title,
-                    detail={
-                        "source": "source_audit_worker",
-                        "rel_path": _hint.rel_path,
-                        "line": _hint.line,
-                        "handler": _hint.handler_name,
-                        "audit_mode": _audit_mode,
-                    },
-                    created_at=_now,
-                )
-                if inserted_hid is None:
-                    return None
-                transition_hypothesis(
-                    conn,
-                    hypothesis_id=inserted_hid,
-                    to_status=HypothesisStatus.INVESTIGATING,
-                    reason_code="SOURCE_AUDIT_START",
-                    ts=_now,
-                )
-                transition_hypothesis(
-                    conn,
-                    hypothesis_id=inserted_hid,
-                    to_status=HypothesisStatus.INDETERMINATE,
-                    reason_code=ReasonCode.MISSING_REPLAY,
-                    ts=_now,
-                )
-                conn.execute(
-                    "INSERT INTO findings"
-                    "(finding_id, task_id, hypothesis_id, status, record_json, created_at)"
-                    " VALUES (?,?,?,?,?,?)",
-                    (
-                        _fid,
-                        task_id,
-                        inserted_hid,
-                        FindingStatus.INDETERMINATE.value,
-                        _record_json,
-                        _now,
-                    ),
-                )
-                return _fid
-
-            created_fid = writer.run(_persist_txn, name="source_audit_persist_finding")
+        reasoning = str(analysis.get("reasoning_summary") or "").strip()[:1000] or (
+            f"静态源码审计在 {hint.rel_path}:{hint.line} 发现候选越权/未授权线索。"
+        )
+        created_fid = _persist_indeterminate_finding(
+            db,
+            task_id=task_id,
+            ep_node_id=ep_node_id,
+            canonical_target=canonical_target,
+            vuln_class=vclass,
+            title=title,
+            reasoning_summary=reasoning,
+            unverified_boundaries=_normalize_str_list(analysis.get("unverified_boundaries")),
+            questions_for_human=_normalize_str_list(analysis.get("questions_for_human")),
+            detail={
+                "source": "source_audit_worker",
+                "rel_path": hint.rel_path,
+                "line": hint.line,
+                "handler": hint.handler_name,
+                "audit_mode": audit_mode,
+            },
+            llm_calls=calls,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            all_canaries=all_canaries,
+            clock=clock,
+            idgen=idgen,
+        )
         if created_fid is not None:
             finding_ids.append(created_fid)
 
@@ -566,6 +726,8 @@ def run_source_audit_mission(
         "findings_created": len(finding_ids),
         "finding_ids": finding_ids,
         "audit_mode": audit_mode,
+        "agent_turns": agent_turns,
+        "tool_calls": tool_calls,
         "llm_calls": llm_calls_total,
         "prompt_tokens": prompt_tokens_total,
         "completion_tokens": completion_tokens_total,
