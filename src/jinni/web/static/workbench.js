@@ -148,7 +148,19 @@ function renderOverview(data) {
         }
       )
     );
-    taskActions.append(checkBtn, trialBtn);
+    const autoBtn = el("button", "自主规划挖掘", "btn btn-sm");
+    autoBtn.type = "button";
+    autoBtn.addEventListener("click", () =>
+      action(
+        autoBtn,
+        () => api(`/api/tasks/${encodeURIComponent(task.task_id)}/run-autonomous`, "POST", "{}"),
+        (res) => {
+          notice(`已入队自主 ReAct 规划作业 ${res.job ? res.job.job_id : ""}`);
+          switchView("overview");
+        }
+      )
+    );
+    taskActions.append(checkBtn, trialBtn, autoBtn);
     card.append(taskActions);
 
     for (const b of data.budgets.filter((item) => item.task_id === task.task_id)) {
@@ -559,6 +571,13 @@ async function refresh() {
 
 function formatJobResultSummary(result) {
   if (!result || typeof result !== "object") return "";
+  if (result.hypotheses_proposed !== undefined) {
+    return (
+      `\n自主轮次: ${result.agent_turns ?? 0} · 工具调用: ${result.tool_calls ?? 0}` +
+      ` · 只读探针: ${result.probes_sent ?? 0} · 新建假设: ${result.hypotheses_proposed ?? 0}` +
+      ` · 模式: ${result.audit_mode || "offline"}`
+    );
+  }
   if (result.trial_status !== undefined) {
     return (
       `\n试跑状态: ${result.trial_status} · 生成线索: ${result.findings_created ?? 0}` +
@@ -799,6 +818,10 @@ function executeChatAction(btn, act) {
   }
   if (act.type === "run_trial" && params.task_id) {
     runManagedTrialFromChat(btn, params);
+    return;
+  }
+  if (act.type === "run_autonomous" && params.task_id) {
+    runAutonomousFromChat(btn, params);
   }
 }
 
@@ -886,6 +909,23 @@ async function runManagedTrialFromChat(btn, params) {
   try {
     const res = await api(
       `/api/tasks/${encodeURIComponent(params.task_id)}/run-trial`,
+      "POST",
+      JSON.stringify({ scheme: params.scheme || "https" })
+    );
+    await trackJobInChat(container, res.job, res.task_id);
+  } catch (e) {
+    notice(e.message, true);
+    btn.disabled = false;
+  }
+}
+
+async function runAutonomousFromChat(btn, params) {
+  const container = $("chat-messages");
+  btn.disabled = true;
+  notice("正在启动多轮自主 Web/API 规划挖掘（ReAct）…");
+  try {
+    const res = await api(
+      `/api/tasks/${encodeURIComponent(params.task_id)}/run-autonomous`,
       "POST",
       JSON.stringify({ scheme: params.scheme || "https" })
     );

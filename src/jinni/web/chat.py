@@ -29,6 +29,7 @@ ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
         "create_task",
         "launch_mission",
         "run_trial",
+        "run_autonomous",
     }
 )
 ALLOWED_VIEWS: frozenset[str] = frozenset(
@@ -55,6 +56,7 @@ _CHAT_SYSTEM_PROMPT = (
     '"principals": ["user_a", "user_b"], "shared_tenancy": "NO"|"UNKNOWN"|"YES", '
     '"program_name": "<name>", "authorized_by": "local-operator", "max_rps": 3.0}\n'
     '   - "run_trial": params={"task_id": "<task_id>", "scheme": "https"|"http"}\n'
+    '   - "run_autonomous": params={"task_id": "<task_id>", "scheme": "https"|"http"}\n'
     "当用户提出一个授权目标域名或本地代码库并希望自动建项托管挖掘时，请生成清晰的"
     "《立项与托管计划单》并附带一张 `launch_mission` 动作卡供用户点击确认"
     "（不要声称已经开始发包）。\n"
@@ -293,7 +295,7 @@ def sanitize_actions(
             if not tid:
                 continue
             params["task_id"] = tid
-        elif atype == "run_trial":
+        elif atype in ("run_trial", "run_autonomous"):
             tid = str(raw_params.get("task_id") or "").strip()[:64]
             scheme = str(raw_params.get("scheme") or "https").strip().lower()
             if not tid or scheme not in ("https", "http"):
@@ -577,6 +579,46 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
                     "type": "switch_view",
                     "label": "打开「SRC 引导向导」",
                     "params": {"view": "wizard"},
+                }
+            ],
+            "mode": "offline",
+        }
+
+    if any(
+        kw in q for kw in ("自主规划", "自主挖掘", "智能探索", "深度渗透", "autonomous")
+    ):
+        if active is not None and tid is not None and int(active.get("endpoint_total", 0) or 0) > 0:
+            ep_total = int(active.get("endpoint_total", 0) or 0)
+            return {
+                "reply": (
+                    f"任务 **{active['name']}**（`{tid}`）已纳管 **{ep_total}** 个端点，"
+                    "可启动多轮自主 ReAct 智能体进行规划、只读越权对比探针与假设提案"
+                    "（写操作与 CONFIRMED 裁决依然严格受控）。"
+                ),
+                "suggested_actions": [
+                    {
+                        "type": "run_autonomous",
+                        "label": "启动自主规划挖掘（ReAct）",
+                        "params": {"task_id": tid, "scheme": "https"},
+                    },
+                    {
+                        "type": "switch_view",
+                        "label": "前往任务与作业中心",
+                        "params": {"view": "overview"},
+                    },
+                ],
+                "mode": "offline",
+            }
+        return {
+            "reply": (
+                "启动自主规划挖掘前，请先创建任务并导入至少 1 份端点资产"
+                "（OpenAPI / HAR / Recon / 本地源码）。"
+            ),
+            "suggested_actions": [
+                {
+                    "type": "switch_view",
+                    "label": "前往「任务与账本」导入资产",
+                    "params": {"view": "overview"},
                 }
             ],
             "mode": "offline",

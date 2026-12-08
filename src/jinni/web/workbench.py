@@ -33,6 +33,7 @@ from jinni.kernel.resolution import UNRESOLVED_INTENT, resolve_finding
 from jinni.kernel.source_worker import run_source_audit_mission
 from jinni.kernel.supervisor import list_resumable_hypotheses
 from jinni.kernel.trial import run_authorized_trial
+from jinni.kernel.webapi_agent import run_autonomous_webapi_agent
 from jinni.ledger import budget
 from jinni.ledger.budget import BudgetLevel
 from jinni.ledger.cas import Cas
@@ -83,6 +84,7 @@ def create_app(
     chat_provider: Any = None,
     audit_provider: Any = None,
     trial_runner: Callable[..., dict[str, Any]] | None = None,
+    egress_override: Any = None,
 ) -> FastAPI:
     root = Path(data_dir)
     db = root / "jinni.db"
@@ -1546,5 +1548,111 @@ def create_app(
                 "readiness": readiness,
             }
         )
+
+    @app.post("/api/tasks/{task_id}/run-autonomous")
+    async def run_autonomous_job_route(task_id: str, request: Request) -> Response:
+        readiness = compute_readiness(task_id)
+        if not readiness["has_assets"]:
+            raise HTTPException(
+                400,
+                "任务尚未导入任何端点资产（HAR/OpenAPI/Recon/源码），无法启动自主规划",
+            )
+        try:
+            raw = await request.body()
+            if len(raw) > 20000:
+                raise ValueError("run-autonomous payload too large")
+            body = json.loads(raw) if raw.strip() else {}
+            if not isinstance(body, dict):
+                raise ValueError("run-autonomous payload must be an object")
+            scheme = str(body.get("scheme") or "https").strip().lower()
+            if scheme not in ("https", "http"):
+                raise ValueError("scheme must be https or http")
+            max_turns = int(body.get("max_turns", 8))
+            if not 1 <= max_turns <= 16:
+                raise ValueError("max_turns must be in 1..16")
+            max_probes = int(body.get("max_probes", 10))
+            if not 0 <= max_probes <= 20:
+                raise ValueError("max_probes must be in 0..20")
+            scan(body)
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "Invalid run-autonomous parameters") from None
+
+        can_probe = egress_override is not None or (
+            runtime_config is not None
+            and bool(runtime_config.gateway_url)
+            and bool(readiness["has_auth_file"])
+        )
+
+        def _run_autonomous_job(handle: JobHandle) -> dict[str, Any]:
+            handle.update("webapi_init", 15, "装载 EKG 资产图谱、主体角色与自主工具箱")
+            handle.check_cancelled()
+
+            if egress_override is not None:
+                res = run_autonomous_webapi_agent(
+                    db,
+                    cas_dir=root / "blobs",
+                    task_id=task_id,
+                    egress=egress_override,
+                    runtime_config=runtime_config,
+                    provider_override=audit_provider,
+                    scheme=scheme,
+                    canaries=all_canaries(),
+                    max_turns=max_turns,
+                    max_probes=max_probes,
+                    on_progress=handle.update,
+                    check_cancelled=handle.check_cancelled,
+                )
+            elif can_probe and runtime_config is not None:
+                from jinni.kernel.runtime import build_runtime
+
+                with build_runtime(runtime_config) as rt:
+                    rt.bind_task(task_id)
+                    res = run_autonomous_webapi_agent(
+                        db,
+                        cas_dir=root / "blobs",
+                        task_id=task_id,
+                        egress=rt.egress,
+                        runtime_config=runtime_config,
+                        provider_override=audit_provider,
+                        scheme=scheme,
+                        canaries=all_canaries(),
+                        max_turns=max_turns,
+                        max_probes=max_probes,
+                        on_progress=handle.update,
+                        check_cancelled=handle.check_cancelled,
+                    )
+            else:
+                res = run_autonomous_webapi_agent(
+                    db,
+                    cas_dir=root / "blobs",
+                    task_id=task_id,
+                    egress=None,
+                    runtime_config=runtime_config,
+                    provider_override=audit_provider,
+                    scheme=scheme,
+                    canaries=all_canaries(),
+                    max_turns=max_turns,
+                    max_probes=0,
+                    on_progress=handle.update,
+                    check_cancelled=handle.check_cancelled,
+                )
+
+            handle.check_cancelled()
+            scan(res)
+            ts_end = SystemClock().now_ms()
+            encoded = json.dumps(res, ensure_ascii=False, sort_keys=True)
+            with actions, Writer(db) as writer:
+                writer.run(
+                    lambda conn: conn.execute(
+                        "INSERT INTO events(task_id,ts,kind,ref_id,payload) VALUES (?,?,?,?,?)",
+                        (task_id, ts_end, "AUTONOMOUS_AGENT_SUMMARY", task_id, encoded),
+                    ),
+                    name="autonomous_agent_summary",
+                )
+            handle.update("done", 95, "自主 Web/API 规划与取证已完成")
+            return res
+
+        job = job_manager.submit(task_id, "webapi_autonomous", _run_autonomous_job)
+        return checked({"status": "launched", "task_id": task_id, "job": job})
 
     return app

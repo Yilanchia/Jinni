@@ -10,7 +10,12 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from jinni.common.clock import SystemClock
+from jinni.common.idgen import UlidIdGen
+from jinni.contracts.egress import ExecuteReceipt, ExecuteRequest
+from jinni.contracts.enums import Outcome
 from jinni.contracts.llm import LLMResponse
+from jinni.ledger.cas import Cas
 from jinni.ledger.db import init_db
 from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
@@ -513,6 +518,178 @@ def test_launch_mission_autonomous_react_agent_end_to_end(tmp_path: Path) -> Non
             (tid,),
         )
         assert len(steps) == 2
+
+
+def test_run_autonomous_webapi_endpoint_and_chat_action(tmp_path: Path) -> None:
+    cleaned = sanitize_actions(
+        [
+            {
+                "type": "run_autonomous",
+                "label": "自主规划",
+                "params": {"task_id": "tsk_abc", "scheme": "http"},
+            },
+            {
+                "type": "run_autonomous",
+                "label": "非法协议",
+                "params": {"task_id": "tsk_abc", "scheme": "file"},
+            },
+        ]
+    )
+    assert len(cleaned) == 1
+    assert cleaned[0]["params"] == {"task_id": "tsk_abc", "scheme": "http"}
+
+    src_dir = tmp_path / "webapi_repo"
+    src_dir.mkdir()
+    (src_dir / "app.py").write_text(
+        "@app.get('/api/v1/profile/{user_id}')\n"
+        "def get_profile(user_id: str):\n"
+        "    return {'user_id': user_id, 'phone': '13811112222'}\n",
+        encoding="utf-8",
+    )
+
+    cas = Cas(tmp_path / "blobs")
+    idgen = UlidIdGen(SystemClock())
+
+    class _FakeEgress:
+        def execute(self, req: ExecuteRequest) -> ExecuteReceipt:
+            sha = cas.put(b'{"user_id":"101","owner":"user_a"}')
+            return ExecuteReceipt(
+                intent_id=req.intent_id,
+                outcome=Outcome.OK,
+                status_code=200,
+                response_headers_sanitized={"content-type": "application/json"},
+                evidence_id=idgen.new_id("ev"),
+                evidence_sha256=sha,
+                elapsed_ms=3,
+                attempt=1,
+            )
+
+    class _DynamicAgentProvider:
+        def __init__(self) -> None:
+            self.step = 0
+            self.target_eid = ""
+
+        def call(self, req: Any) -> LLMResponse:
+            self.step += 1
+            if self.step == 1:
+                body = {"thought": "列出端点", "action": "list_endpoints", "args": {}}
+            elif self.step == 2:
+                obs_txt = str(req.messages[-1]["content"])
+                # Parse endpoint_node_id dynamically from list_endpoints tool observation
+                marker = obs_txt.split("返回结果：\n", 1)[-1]
+                eps = json.loads(marker)["endpoints"]
+                self.target_eid = str(eps[0]["endpoint_node_id"])
+                body = {
+                    "thought": "使用 anon 发一次只读探针确认是否存在未授权",
+                    "action": "probe_readonly",
+                    "args": {
+                        "endpoint_node_id": self.target_eid,
+                        "principal": "anon",
+                        "path_params": {"id": "101"},
+                    },
+                }
+            elif self.step == 3:
+                body = {
+                    "thought": "anon 访问成功返回 200，提出 UNAUTH 假设",
+                    "action": "propose_hypothesis",
+                    "args": {
+                        "endpoint_node_id": self.target_eid,
+                        "vuln_class": "UNAUTH",
+                        "title": "自主 Web/API 探针：匿名可读 profile",
+                        "rationale": "只读探针返回 200 及 owner=user_a 敏感体。",
+                        "risk": "READ_ONLY",
+                        "sample_id": "101",
+                    },
+                }
+            else:
+                body = {
+                    "thought": "完成动态规划与假设提案",
+                    "action": "finish",
+                    "summary": "发现 1 个待实证 UNAUTH 假设。",
+                    "next_steps": ["启动 Verifier 验证"],
+                }
+            return LLMResponse(
+                content=json.dumps(body, ensure_ascii=False),
+                prompt_tokens=70,
+                completion_tokens=25,
+                model=req.model,
+            )
+
+    app = create_app(
+        tmp_path, audit_provider=_DynamicAgentProvider(), egress_override=_FakeEgress()
+    )
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        # 1. Create task + import source routes
+        t_resp = client.post(
+            "/api/tasks",
+            headers=HEADERS,
+            json={"name": "dyn-react", "allowed_hosts": ["api.example.com"]},
+        )
+        assert t_resp.status_code == 200
+        tid = t_resp.json()["task_id"]
+
+        # Without assets -> run-autonomous rejected 400
+        bad_auto = client.post(f"/api/tasks/{tid}/run-autonomous", headers=HEADERS, json={})
+        assert bad_auto.status_code == 400
+
+        imp = client.post(
+            f"/api/tasks/{tid}/import-source",
+            headers=HEADERS,
+            json={"source_dir": str(src_dir), "host": "api.example.com"},
+        )
+        assert imp.status_code == 200
+
+        # 2. Chat suggests run_autonomous action card
+        chat_resp = client.post(
+            "/api/chat",
+            headers=HEADERS,
+            json={"task_id": tid, "message": "请启动自主规划挖掘探索越权"},
+        )
+        assert chat_resp.status_code == 200
+        acts = chat_resp.json()["suggested_actions"]
+        auto_acts = [a for a in acts if a["type"] == "run_autonomous"]
+        assert len(auto_acts) == 1
+        assert auto_acts[0]["params"]["task_id"] == tid
+
+        # 3. Launch autonomous job and poll to COMPLETED
+        run_resp = client.post(
+            f"/api/tasks/{tid}/run-autonomous",
+            headers=HEADERS,
+            json={"scheme": "http", "max_turns": 6, "max_probes": 4},
+        )
+        assert run_resp.status_code == 200
+        job_id = run_resp.json()["job"]["job_id"]
+
+        final_job = None
+        for _ in range(60):
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200
+            final_job = jr.json()
+            if final_job["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None and final_job["status"] == "COMPLETED"
+        assert final_job["result"]["audit_mode"] == "autonomous_live"
+        assert final_job["result"]["probes_sent"] == 1
+        assert final_job["result"]["hypotheses_proposed"] == 1
+
+        db = tmp_path / "jinni.db"
+        assert read_one(
+            db,
+            "SELECT kind FROM events WHERE task_id=? AND kind='AUTONOMOUS_AGENT_SUMMARY'",
+            (tid,),
+        ) is not None
+        assert len(
+            read_all(db, "SELECT kind FROM events WHERE task_id=? AND kind='AGENT_STEP'", (tid,))
+        ) == 4
+
+    js_src = (STATIC / "workbench.js").read_text(encoding="utf-8")
+    assert "runAutonomousFromChat" in js_src
+    assert "innerHTML" not in js_src
+    assert "outerHTML" not in js_src
+    assert "insertAdjacentHTML" not in js_src
+
 
 
 

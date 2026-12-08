@@ -1,0 +1,1039 @@
+"""动态 Web/API 自主规划 ReAct 智能体引擎（v2.6.0 Slice 1）。
+
+让智能体在授权 Web/API 目标上自主规划多轮调查步骤：
+- `list_endpoints` / `inspect_endpoint` / `list_findings` / `list_principals`：
+  读取脱敏 EKG 资产、参数线索、灰盒源码位置、已有发现与逻辑主体；
+- `probe_readonly`：仅允许 `GET`/`HEAD`/`OPTIONS`，经由 `EgressPort` +
+  `IntentStore` 两阶段提交 + `Budget` 预检实扣发送受控只读探针；
+- `propose_hypothesis`：仅创建 PTG `PROPOSED` 假设（绝不绕过独立 Verifier）；
+- `finish`：收敛全局策略并退出多轮循环。
+
+安全铁律：
+- 静态与自主阶段**永不**直接输出 `CONFIRMED`；
+- 写方法（`POST`/`PUT`/`PATCH`/`DELETE`）在 `probe_readonly` 中强制拦截（`WRITE_BLOCKED`）；
+- 所有模型输入、探针观察摘要、`AGENT_STEP` 流水与假设内容均经 `assert_no_credentials` 扫描。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlencode
+
+from jinni.common.clock import SystemClock
+from jinni.common.config import RuntimeConfig
+from jinni.common.idgen import UlidIdGen
+from jinni.common.json_util import strip_json_fence
+from jinni.contracts.artifact import Artifact
+from jinni.contracts.egress import READ_ONLY_HTTP_METHODS, ExecuteRequest
+from jinni.contracts.enums import ActionRisk, ActionType, ArtifactKind, Outcome, Trust, VulnClass
+from jinni.contracts.ledger import BudgetCharge, StepIntent, StepReceipt
+from jinni.contracts.llm import LLMRouterError, LLMTransientError
+from jinni.gateway.port import EgressPort
+from jinni.gateway.server import compute_http_request_digest
+from jinni.graph.ptg import create_hypothesis
+from jinni.kernel.orchestrator import _load_body_from_cas, register_artifact
+from jinni.ledger import budget
+from jinni.ledger.budget import BudgetLevel
+from jinni.ledger.cas import Cas
+from jinni.ledger.errors import BudgetNotFound
+from jinni.ledger.intents import IntentStore
+from jinni.ledger.reader import read_all, read_one
+from jinni.ledger.writer import Writer
+from jinni.llm.router import OpenAICompatibleProvider, ProviderRequest
+from jinni.packs.webapi.principals import PrincipalsConfig
+from jinni.report.render import CredentialLeakError, assert_no_credentials
+
+_ALLOWED_WEBAPI_ACTIONS: frozenset[str] = frozenset(
+    {
+        "list_endpoints",
+        "inspect_endpoint",
+        "list_findings",
+        "list_principals",
+        "probe_readonly",
+        "propose_hypothesis",
+        "finish",
+    }
+)
+_SAFE_RESPONSE_HEADERS: frozenset[str] = frozenset(
+    {"content-type", "cache-control", "x-request-id", "location"}
+)
+_PATH_PLACEHOLDER_RE = re.compile(r"\{([^}]+)\}")
+
+_WEBAPI_AGENT_SYSTEM_PROMPT = (
+    "你是 Jinni 本地授权安全研究平台的自主 Web/API 动态规划智能体，采用 ReAct 多轮取证模式。\n"
+    "你只能在以下白名单工具中单轮选择 1 个调用，或调用 finish 结束：\n"
+    '1. "list_endpoints": {"filter_text": "<可选过滤关键字>", "limit": 30}\n'
+    '2. "inspect_endpoint": {"endpoint_node_id": "<node_id>"}\n'
+    '3. "list_findings": {"status": "<可选状态>", "limit": 20}\n'
+    '4. "list_principals": {}\n'
+    '5. "probe_readonly": {"endpoint_node_id": "<node_id>", "principal": "<主体名>", '
+    '"path_params": {"<参数名>": "<值>"}, "query_params": {"<键>": "<值>"}}\n'
+    '6. "propose_hypothesis": {"endpoint_node_id": "<node_id>", '
+    '"vuln_class": "BOLA"|"BFLA"|"UNAUTH", "title": "<简洁中文标题>", '
+    '"rationale": "<结合探针或灰盒线索的依据>", "risk": "READ_ONLY"|"STATE_MUTATING", '
+    '"sample_id": "<可选>", "write_payload_hint": {}}\n'
+    '7. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
+    "严格铁律：\n"
+    "- 绝不可宣称 CONFIRMED；漏洞实证必须留给独立 Verifier 或人工写操作审批。\n"
+    "- probe_readonly 仅允许 GET/HEAD/OPTIONS；写端点请直接调用 propose_hypothesis"
+    '（risk="STATE_MUTATING"）。\n'
+    "- 对怀疑越权的只读端点，优先对比属主主体、跨主体（user_b）与 anon 的返回状态与字段差异。\n"
+    "- 每一轮严格只输出单个合法 JSON 对象：\n"
+    '  工具轮：{"thought": "<分析与策略>", "action": "<tool_name>", "args": {...}}\n'
+    '  或结束轮：{"thought": "<总结>", "action": "finish", "summary": "...", "next_steps": [...]}'
+)
+
+
+def _next_step_seq(db_path: Path, task_id: str) -> int:
+    row = read_one(
+        db_path,
+        "SELECT COALESCE(MAX(step_seq), 0) FROM step_intents WHERE task_id=?",
+        (task_id,),
+    )
+    return (int(row[0]) if row is not None else 0) + 1
+
+
+def _coerce_vuln_class(raw: Any) -> VulnClass:
+    text = str(raw or "").strip().upper()
+    for member in VulnClass:
+        if member.value == text:
+            return member
+    return VulnClass.BOLA
+
+
+def _build_probe_url(
+    scheme: str,
+    host: str,
+    path_template: str,
+    path_params: dict[str, Any] | None,
+    query_params: dict[str, Any] | None,
+) -> str:
+    clean_path = path_template.split("#", 1)[0]
+    if not clean_path.startswith("/"):
+        clean_path = "/" + clean_path
+
+    provided = {str(k): str(v) for k, v in (path_params or {}).items() if v is not None}
+    fallback_vals = list(provided.values())
+
+    def _replace(match: re.Match[str]) -> str:
+        pname = match.group(1)
+        val = provided.get(pname)
+        if val is None and fallback_vals:
+            val = fallback_vals[0]
+        return quote(val if val is not None else "1", safe="")
+
+    resolved_path = _PATH_PLACEHOLDER_RE.sub(_replace, clean_path)
+    base_url = f"{scheme}://{host}{resolved_path}"
+    if query_params:
+        items = [
+            (str(k)[:40], str(v)[:120])
+            for k, v in list(query_params.items())[:6]
+            if k and v is not None
+        ]
+        if items:
+            sep = "&" if "?" in base_url else "?"
+            return base_url + sep + urlencode(items)
+    return base_url
+
+
+class WebApiToolbox:
+    """严格沙箱化的动态 Web/API 研究工具箱（仅允许受控只读探针与 PROPOSED 提案）。"""
+
+    def __init__(
+        self,
+        db_path: Path,
+        cas: Cas,
+        *,
+        task_id: str,
+        egress: EgressPort | None,
+        principals: PrincipalsConfig,
+        scheme: str = "https",
+        max_probes: int = 12,
+        canaries: tuple[str, ...] = (),
+    ) -> None:
+        self._db = db_path
+        self._cas = cas
+        self._task_id = task_id
+        self._egress = egress
+        self._principals = principals
+        self._scheme = scheme if scheme in ("https", "http") else "https"
+        self._max_probes = max(0, int(max_probes))
+        self._canaries = canaries
+        self._probes_sent = 0
+        self._hypothesis_ids: list[str] = []
+        self._clock = SystemClock()
+        self._idgen = UlidIdGen(self._clock)
+        self._allowed_principals = frozenset(
+            {"anon", *(p.principal for p in principals.principals)}
+        )
+
+    @property
+    def probes_sent(self) -> int:
+        return self._probes_sent
+
+    @property
+    def hypothesis_ids(self) -> list[str]:
+        return list(self._hypothesis_ids)
+
+    def _scan(self, value: Any) -> None:
+        if isinstance(value, str):
+            assert_no_credentials(value, canaries=self._canaries)
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                self._scan(k)
+                self._scan(v)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                self._scan(item)
+
+    def list_endpoints(self, *, filter_text: str = "", limit: int = 30) -> dict[str, Any]:
+        cap = max(1, min(60, int(limit)))
+        needle = str(filter_text or "").strip().lower()
+        rows = read_all(
+            self._db,
+            "SELECT node_id, canonical_key, attrs_json, trust FROM ekg_nodes"
+            " WHERE task_id=? AND type='Endpoint' ORDER BY canonical_key ASC",
+            (self._task_id,),
+        )
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            attrs = json.loads(str(row["attrs_json"] or "{}"))
+            ckey = str(row["canonical_key"])
+            if needle and needle not in ckey.lower():
+                continue
+            src_hints = attrs.get("source_hints") if isinstance(attrs, dict) else None
+            items.append(
+                {
+                    "endpoint_node_id": str(row["node_id"]),
+                    "canonical_key": ckey,
+                    "method": str(attrs.get("method") or "GET").upper(),
+                    "host": str(attrs.get("host") or ""),
+                    "path_template": str(attrs.get("path_template") or ""),
+                    "trust": str(row["trust"]),
+                    "response_field_pointers": list(
+                        (attrs.get("response_field_pointers") or [])[:8]
+                    ),
+                    "source_hints": src_hints if isinstance(src_hints, dict) else {},
+                }
+            )
+            if len(items) >= cap:
+                break
+        res = {"total_listed": len(items), "endpoints": items}
+        self._scan(res)
+        return res
+
+    def inspect_endpoint(self, *, endpoint_node_id: str) -> dict[str, Any]:
+        nid = str(endpoint_node_id or "").strip()
+        row = read_one(
+            self._db,
+            "SELECT node_id, canonical_key, attrs_json, trust FROM ekg_nodes"
+            " WHERE task_id=? AND type='Endpoint' AND node_id=?",
+            (self._task_id, nid),
+        )
+        if row is None:
+            raise KeyError(f"endpoint not found: {nid!r}")
+
+        attrs = json.loads(str(row["attrs_json"] or "{}"))
+        param_rows = read_all(
+            self._db,
+            "SELECT p.node_id, p.canonical_key, p.attrs_json FROM ekg_edges e"
+            " JOIN ekg_nodes p ON e.dst = p.node_id"
+            " WHERE e.task_id=? AND e.src=? AND e.rel='HAS_PARAM' AND p.type='Parameter'",
+            (self._task_id, nid),
+        )
+        params: list[dict[str, Any]] = []
+        for prow in param_rows:
+            pattrs = json.loads(str(prow["attrs_json"] or "{}"))
+            params.append(
+                {
+                    "name": str(pattrs.get("name") or ""),
+                    "where": str(pattrs.get("where") or ""),
+                    "param_kind": str(pattrs.get("param_kind") or ""),
+                    "sample_values": list((pattrs.get("sample_values") or [])[:3]),
+                }
+            )
+
+        hyps = [
+            {
+                "hypothesis_id": str(h["node_id"]),
+                "status": str(h["status"]),
+                "vuln_class": str(h["vuln_class"]),
+                "title": str(h["title"]),
+            }
+            for h in read_all(
+                self._db,
+                "SELECT node_id, status, vuln_class, title FROM ptg_nodes"
+                " WHERE task_id=? AND type='Hypothesis' AND target_endpoint_node=?",
+                (self._task_id, nid),
+            )
+        ]
+
+        res = {
+            "endpoint_node_id": nid,
+            "canonical_key": str(row["canonical_key"]),
+            "method": str(attrs.get("method") or "GET").upper(),
+            "host": str(attrs.get("host") or ""),
+            "path_template": str(attrs.get("path_template") or ""),
+            "response_field_pointers": list((attrs.get("response_field_pointers") or [])[:12]),
+            "source_hints": attrs.get("source_hints") or {},
+            "parameters": params,
+            "existing_hypotheses": hyps,
+        }
+        self._scan(res)
+        return res
+
+    def list_findings(self, *, status: str = "", limit: int = 20) -> dict[str, Any]:
+        cap = max(1, min(40, int(limit)))
+        st_filter = str(status or "").strip().upper()
+        rows = read_all(
+            self._db,
+            "SELECT finding_id, status, record_json FROM findings"
+            " WHERE task_id=? ORDER BY created_at DESC LIMIT ?",
+            (self._task_id, cap * 2),
+        )
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            rec = json.loads(str(row["record_json"]))
+            st = str(row["status"])
+            if st_filter and st != st_filter:
+                continue
+            items.append(
+                {
+                    "finding_id": str(row["finding_id"]),
+                    "status": st,
+                    "vuln_class": str(rec.get("vuln_class") or ""),
+                    "target": str(rec.get("target") or ""),
+                    "title": str(rec.get("title") or "")[:140],
+                    "reason_codes": list(rec.get("reason_codes") or []),
+                }
+            )
+            if len(items) >= cap:
+                break
+        res = {"findings": items}
+        self._scan(res)
+        return res
+
+    def list_principals(self) -> dict[str, Any]:
+        return {
+            "shared_tenancy": self._principals.shared_tenancy,
+            "principals": [
+                {"principal": p.principal, "role": p.role} for p in self._principals.principals
+            ],
+            "available_probe_principals": sorted(self._allowed_principals),
+        }
+
+    def probe_readonly(
+        self,
+        *,
+        endpoint_node_id: str,
+        principal: str = "anon",
+        path_params: dict[str, Any] | None = None,
+        query_params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if self._egress is None:
+            return {
+                "error": (
+                    "EGRESS_UNAVAILABLE: 当前未配置出站网关（gateway_url），"
+                    "请基于 EKG 与源码线索调用 propose_hypothesis 提出待验证假设。"
+                )
+            }
+        if self._probes_sent >= self._max_probes:
+            return {
+                "error": (
+                    f"PROBE_LIMIT_REACHED: 已达到本次托管只读探针上限 ({self._max_probes})，"
+                    "请基于现有观测收敛并调用 finish。"
+                )
+            }
+
+        nid = str(endpoint_node_id or "").strip()
+        row = read_one(
+            self._db,
+            "SELECT canonical_key, attrs_json FROM ekg_nodes"
+            " WHERE task_id=? AND type='Endpoint' AND node_id=?",
+            (self._task_id, nid),
+        )
+        if row is None:
+            raise KeyError(f"endpoint not found: {nid!r}")
+
+        attrs = json.loads(str(row["attrs_json"] or "{}"))
+        method = str(attrs.get("method") or "GET").strip().upper()
+        if method not in READ_ONLY_HTTP_METHODS:
+            return {
+                "error": (
+                    f"WRITE_BLOCKED: probe_readonly 仅允许 GET/HEAD/OPTIONS（当前为 {method}）；"
+                    '写操作端点请调用 propose_hypothesis(..., risk="STATE_MUTATING") 等待人工审批。'
+                )
+            }
+
+        clean_prin = str(principal or "anon").strip().lower()
+        if clean_prin not in self._allowed_principals:
+            raise ValueError(
+                f"principal {clean_prin!r} not in allowed list {sorted(self._allowed_principals)}"
+            )
+
+        host = str(attrs.get("host") or "").strip().lower()
+        path_template = str(attrs.get("path_template") or "/").strip()
+        if not host:
+            raise ValueError("endpoint missing host attribute")
+
+        url = _build_probe_url(self._scheme, host, path_template, path_params, query_params)
+        self._scan(url)
+
+        with Writer(self._db) as writer:
+            intents = IntentStore(writer, self._clock, self._cas)
+            seq = _next_step_seq(self._db, self._task_id)
+            intent_id = self._idgen.new_id("int")
+            req_model = ExecuteRequest(
+                task_id=self._task_id,
+                intent_id=intent_id,
+                idempotency_key="pending",
+                method=method,  # type: ignore[arg-type]
+                url=url,  # type: ignore[arg-type]
+                principal=clean_prin,
+                action_risk=ActionRisk.READ_ONLY,
+            )
+            digest = compute_http_request_digest(
+                method=req_model.method,
+                url=str(req_model.url),
+                principal=req_model.principal,
+                body_b64=req_model.body_b64,
+            )
+            op_key = f"webapi_probe:{self._task_id}:seq{seq}:{digest[:12]}"
+            exec_req = req_model.model_copy(update={"idempotency_key": op_key})
+            intent = StepIntent(
+                intent_id=intent_id,
+                task_id=self._task_id,
+                step_seq=seq,
+                action_type=ActionType.HTTP_EXECUTE,
+                action_risk=ActionRisk.READ_ONLY,
+                idempotency_key=f"webapi_probe:{self._task_id}:seq{seq}",
+                request_digest=digest,
+            )
+
+            has_budget = (
+                read_one(
+                    self._db,
+                    "SELECT 1 FROM budgets WHERE task_id=? AND level='TASK' AND owner_id=? LIMIT 1",
+                    (self._task_id, self._task_id),
+                )
+                is not None
+            )
+            begin_res = intents.begin(
+                intent,
+                precheck_charge=BudgetCharge(d_steps=1, d_http_requests=1, reason="OK"),
+            )
+            if begin_res.budget_outcome is not None and not begin_res.budget_outcome.ok:
+                return {"error": "BUDGET_EXHAUSTED: 任务 HTTP 预算已耗尽，请调用 finish 收敛。"}
+
+            intents.mark_sent(intent_id)
+            exec_rcp = self._egress.execute(exec_req)
+            self._probes_sent += 1
+
+            art_id: str | None = None
+            if exec_rcp.evidence_sha256 is not None:
+                sha = exec_rcp.evidence_sha256
+                size_bytes = len(self._cas.get(sha))
+                art_model = Artifact(
+                    artifact_id=self._idgen.new_id("art"),
+                    kind=ArtifactKind.HTTP_RAW,
+                    trust=Trust.UNTRUSTED_EXTERNAL,
+                    sha256=sha,
+                    size_bytes=size_bytes,
+                    media_type="application/json",
+                    parent_id=None,
+                    sanitized=True,
+                )
+                art_id = register_artifact(
+                    writer, self._clock, task_id=self._task_id, artifact=art_model
+                )
+
+            step_rcp = StepReceipt(
+                receipt_id=self._idgen.new_id("rcp"),
+                intent_id=intent_id,
+                outcome=exec_rcp.outcome,
+                evidence_artifact_id=art_id,
+                summary={
+                    "status_code": exec_rcp.status_code,
+                    "evidence_id": exec_rcp.evidence_id,
+                    "slot": "autonomous_readonly_probe",
+                    "principal": clean_prin,
+                    "gateway_op_key": op_key,
+                    "attempt": exec_rcp.attempt,
+                },
+            )
+            egress_charges_http = bool(getattr(self._egress, "has_budget_recorder", False))
+            d_http = 0 if egress_charges_http else max(1, exec_rcp.attempt)
+            charge_reason = "OK" if exec_rcp.outcome is Outcome.OK else "FAILED"
+            charge = (
+                BudgetCharge(d_steps=1, d_http_requests=d_http, reason=charge_reason)  # type: ignore[arg-type]
+                if has_budget
+                else None
+            )
+            intents.commit(
+                step_rcp,
+                (),
+                charge=charge,
+                evidence_sha256=exec_rcp.evidence_sha256,
+            )
+
+        body_text = ""
+        if exec_rcp.evidence_sha256 is not None:
+            body_text = _load_body_from_cas(self._cas, exec_rcp)
+
+        json_keys: list[str] = []
+        if body_text:
+            with contextlib.suppress(ValueError):
+                parsed_body = json.loads(body_text)
+                if isinstance(parsed_body, dict):
+                    json_keys = [str(k)[:50] for k in list(parsed_body.keys())[:20]]
+
+        safe_headers = {
+            k.lower(): str(v)[:120]
+            for k, v in exec_rcp.response_headers_sanitized.items()
+            if k.lower() in _SAFE_RESPONSE_HEADERS
+        }
+        obs = {
+            "endpoint_node_id": nid,
+            "principal": clean_prin,
+            "method": method,
+            "outcome": exec_rcp.outcome.value,
+            "status_code": exec_rcp.status_code,
+            "block_reason": exec_rcp.block_reason.value if exec_rcp.block_reason else None,
+            "evidence_id": exec_rcp.evidence_id,
+            "artifact_id": art_id,
+            "headers": safe_headers,
+            "json_keys": json_keys,
+            "body_preview": body_text[:1200],
+        }
+        self._scan(obs)
+        return obs
+
+    def propose_hypothesis(
+        self,
+        *,
+        endpoint_node_id: str,
+        vuln_class: str,
+        title: str,
+        rationale: str,
+        risk: str = "READ_ONLY",
+        sample_id: str = "",
+        write_payload_hint: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        nid = str(endpoint_node_id or "").strip()
+        row = read_one(
+            self._db,
+            "SELECT canonical_key, attrs_json FROM ekg_nodes"
+            " WHERE task_id=? AND type='Endpoint' AND node_id=?",
+            (self._task_id, nid),
+        )
+        if row is None:
+            raise KeyError(f"endpoint not found: {nid!r}")
+
+        attrs = json.loads(str(row["attrs_json"] or "{}"))
+        vclass = _coerce_vuln_class(vuln_class)
+        clean_risk = str(risk or "READ_ONLY").strip().upper()
+        if clean_risk not in ("READ_ONLY", "STATE_MUTATING"):
+            clean_risk = "READ_ONLY"
+        clean_title = str(title or "").strip()[:180]
+        if not clean_title:
+            clean_title = f"[{vclass.value}] {row['canonical_key']} 自主规划候选假设"
+        clean_rationale = str(rationale or "").strip()[:800] or "自主规划智能体依据图谱与探针提案"
+        payload_hint = dict(write_payload_hint) if isinstance(write_payload_hint, dict) else {}
+
+        self._scan(clean_title)
+        self._scan(clean_rationale)
+        self._scan(sample_id)
+        self._scan(payload_hint)
+
+        non_anon = [p.principal for p in self._principals.principals if p.principal != "anon"]
+        owner_p = non_anon[0] if non_anon else "anon"
+        other_p = non_anon[1] if len(non_anon) > 1 else None
+
+        hid = self._idgen.new_id("hyp")
+        now = self._clock.now_ms()
+        detail: dict[str, Any] = {
+            "source": "webapi_autonomous_agent",
+            "endpoint_key": str(row["canonical_key"]),
+            "method": str(attrs.get("method") or "GET").upper(),
+            "host": str(attrs.get("host") or ""),
+            "path_template": str(attrs.get("path_template") or ""),
+            "protocol": str(attrs.get("protocol") or "REST"),
+            "owner_principal": owner_p if vclass is not VulnClass.UNAUTH else "anon",
+            "other_principal": other_p,
+            "resource_id_owned": str(sample_id or "1"),
+            "action_risk": clean_risk,
+            "rationale": clean_rationale,
+            "write_payload_hint": payload_hint,
+            "requires_human_write_approval": clean_risk == "STATE_MUTATING",
+        }
+        with Writer(self._db) as writer:
+            inserted_hid = writer.run(
+                lambda conn: create_hypothesis(
+                    conn,
+                    hypothesis_id=hid,
+                    task_id=self._task_id,
+                    vuln_class=vclass,
+                    target_endpoint_node=nid,
+                    title=clean_title,
+                    detail=detail,
+                    created_at=now,
+                ),
+                name="webapi_agent_propose_hypothesis",
+            )
+        if inserted_hid is not None:
+            self._hypothesis_ids.append(inserted_hid)
+        return {
+            "hypothesis_id": inserted_hid,
+            "status": "PROPOSED",
+            "vuln_class": vclass.value,
+            "risk": clean_risk,
+            "deduplicated": inserted_hid is None,
+        }
+
+    def dispatch(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            if action == "list_endpoints":
+                return self.list_endpoints(
+                    filter_text=str(args.get("filter_text") or ""),
+                    limit=int(args.get("limit", 30)),
+                )
+            if action == "inspect_endpoint":
+                return self.inspect_endpoint(
+                    endpoint_node_id=str(args.get("endpoint_node_id") or "")
+                )
+            if action == "list_findings":
+                return self.list_findings(
+                    status=str(args.get("status") or ""),
+                    limit=int(args.get("limit", 20)),
+                )
+            if action == "list_principals":
+                return self.list_principals()
+            if action == "probe_readonly":
+                raw_pp = args.get("path_params")
+                raw_qp = args.get("query_params")
+                return self.probe_readonly(
+                    endpoint_node_id=str(args.get("endpoint_node_id") or ""),
+                    principal=str(args.get("principal") or "anon"),
+                    path_params=raw_pp if isinstance(raw_pp, dict) else None,
+                    query_params=raw_qp if isinstance(raw_qp, dict) else None,
+                )
+            if action == "propose_hypothesis":
+                raw_hint = args.get("write_payload_hint")
+                return self.propose_hypothesis(
+                    endpoint_node_id=str(args.get("endpoint_node_id") or ""),
+                    vuln_class=str(args.get("vuln_class") or "BOLA"),
+                    title=str(args.get("title") or ""),
+                    rationale=str(args.get("rationale") or ""),
+                    risk=str(args.get("risk") or "READ_ONLY"),
+                    sample_id=str(args.get("sample_id") or ""),
+                    write_payload_hint=raw_hint if isinstance(raw_hint, dict) else None,
+                )
+            raise ValueError(f"unsupported action: {action!r}")
+        except CredentialLeakError:
+            raise
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            return {"error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+
+
+def _charge_webapi_agent_budget(
+    db_path: Path,
+    task_id: str,
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    reason: str,
+) -> None:
+    try:
+        with Writer(db_path) as writer:
+            now = SystemClock().now_ms()
+
+            def _txn(conn: Any) -> None:
+                budget.charge(
+                    conn,
+                    task_id,
+                    [(BudgetLevel.TASK, task_id)],
+                    BudgetCharge(
+                        d_steps=1,
+                        d_prompt_tokens=max(0, int(prompt_tokens)),
+                        d_completion_tokens=max(0, int(completion_tokens)),
+                        d_http_requests=0,
+                        reason=reason,  # type: ignore[arg-type]
+                    ),
+                    intent_id=None,
+                    ts=now,
+                    allow_overshoot_record=True,
+                )
+
+            writer.run(_txn, name="webapi_agent_llm_charge")
+    except BudgetNotFound:
+        return
+
+
+def _record_webapi_agent_step(
+    db_path: Path,
+    task_id: str,
+    *,
+    payload: dict[str, Any],
+    canaries: tuple[str, ...],
+) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    assert_no_credentials(encoded, canaries=canaries)
+    now = SystemClock().now_ms()
+    with contextlib.suppress(Exception), Writer(db_path) as writer:
+        writer.run(
+            lambda conn: conn.execute(
+                "INSERT INTO events(task_id,ts,kind,ref_id,payload) VALUES (?,?,?,?,?)",
+                (task_id, now, "AGENT_STEP", task_id, encoded),
+            ),
+            name="webapi_agent_step",
+        )
+
+
+def _window_messages(messages: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    if len(messages) <= 14:
+        return tuple(messages)
+    return tuple([messages[0], messages[1], *messages[-12:]])
+
+
+def _run_offline_strategy(toolbox: WebApiToolbox) -> None:
+    listed = toolbox.list_endpoints(limit=30)["endpoints"]
+
+    def _score(ep: dict[str, Any]) -> tuple[int, int, str]:
+        sh = ep.get("source_hints") or {}
+        missing_auth = 0 if isinstance(sh, dict) and sh.get("missing_auth_hint") else 1
+        has_id = 0 if "{id" in str(ep.get("path_template") or "") else 1
+        return (missing_auth, has_id, str(ep.get("canonical_key") or ""))
+
+    ranked = sorted(listed, key=_score)
+    proposed = 0
+    for ep in ranked:
+        if proposed >= 5:
+            break
+        sh = ep.get("source_hints") or {}
+        missing_auth = bool(isinstance(sh, dict) and sh.get("missing_auth_hint"))
+        path_t = str(ep.get("path_template") or "")
+        method = str(ep.get("method") or "GET").upper()
+        has_id = "{id" in path_t
+        if not missing_auth and not has_id:
+            continue
+        vclass = "UNAUTH" if missing_auth and not has_id else "BOLA"
+        risk = "READ_ONLY" if method in READ_ONLY_HTTP_METHODS else "STATE_MUTATING"
+        res = toolbox.propose_hypothesis(
+            endpoint_node_id=ep["endpoint_node_id"],
+            vuln_class=vclass,
+            title=f"[{vclass}] {ep['canonical_key']} 离线优先级提案",
+            rationale="依据 EKG 路由参数与灰盒缺鉴权线索自动列为优先验证假设。",
+            risk=risk,
+        )
+        if not res.get("deduplicated"):
+            proposed += 1
+
+
+def run_autonomous_webapi_agent(
+    db_path: Path | str,
+    *,
+    cas_dir: Path | str,
+    task_id: str,
+    egress: EgressPort | None = None,
+    runtime_config: RuntimeConfig | None = None,
+    provider_override: Any = None,
+    scheme: str = "https",
+    canaries: Sequence[str] = (),
+    max_turns: int = 10,
+    max_probes: int = 12,
+    on_progress: Callable[[str, int, str], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """运行多轮自主 Web/API 规划与受控只读探测智能体。"""
+    db = Path(db_path)
+    cas = Cas(cas_dir)
+
+    def _cancelled() -> None:
+        if check_cancelled is not None:
+            check_cancelled()
+
+    def _progress(stage: str, pct: int, msg: str) -> None:
+        if on_progress is not None:
+            on_progress(stage, pct, msg)
+
+    _cancelled()
+    task_row = read_one(db, "SELECT name, config_json FROM tasks WHERE task_id=?", (task_id,))
+    if task_row is None:
+        raise ValueError(f"task not found: {task_id!r}")
+
+    principals = PrincipalsConfig(principals=())
+    try:
+        cfg_obj = json.loads(str(task_row["config_json"] or "{}"))
+        if isinstance(cfg_obj, dict) and isinstance(cfg_obj.get("principals"), dict):
+            principals = PrincipalsConfig.model_validate(cfg_obj["principals"])
+    except (ValueError, TypeError):
+        principals = PrincipalsConfig(principals=())
+
+    extra_secrets = [s for s in canaries if s]
+    if runtime_config is not None:
+        for key_val in (runtime_config.llm.extractor.api_key, runtime_config.llm.worker.api_key):
+            if key_val:
+                extra_secrets.append(key_val)
+    all_canaries = tuple(dict.fromkeys(extra_secrets))
+
+    toolbox = WebApiToolbox(
+        db,
+        cas,
+        task_id=task_id,
+        egress=egress,
+        principals=principals,
+        scheme=scheme,
+        max_probes=max_probes,
+        canaries=all_canaries,
+    )
+
+    use_live = provider_override is not None or (
+        runtime_config is not None
+        and runtime_config.llm.mode == "openai_compatible"
+        and bool(runtime_config.llm.worker.api_key)
+    )
+
+    if not use_live:
+        _progress("webapi_offline", 55, "离线策略排序端点并生成待验证假设")
+        _run_offline_strategy(toolbox)
+        return {
+            "task_id": task_id,
+            "audit_mode": "offline",
+            "agent_turns": 0,
+            "tool_calls": 0,
+            "probes_sent": toolbox.probes_sent,
+            "hypotheses_proposed": len(toolbox.hypothesis_ids),
+            "hypothesis_ids": toolbox.hypothesis_ids,
+            "agent_summary": "离线确定性策略已依据路由参数与灰盒线索生成优先假设。",
+            "next_steps": ["配置在线模型 Key 或运行托管试跑验证所提假设。"],
+            "llm_calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
+
+    model_name = (
+        runtime_config.llm.worker.model
+        if runtime_config is not None and runtime_config.llm.worker.model
+        else "jinni-webapi-strategist"
+    )
+    overview = {
+        "task_id": task_id,
+        "task_name": str(task_row["name"]),
+        "egress_available": egress is not None,
+        "principals": toolbox.list_principals(),
+        "endpoints_preview": toolbox.list_endpoints(limit=15),
+        "existing_findings": toolbox.list_findings(limit=10),
+    }
+    overview_text = json.dumps(overview, ensure_ascii=False)
+    assert_no_credentials(_WEBAPI_AGENT_SYSTEM_PROMPT, canaries=all_canaries)
+    assert_no_credentials(overview_text, canaries=all_canaries)
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _WEBAPI_AGENT_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                "请围绕以下已授权 Web/API 任务自主规划取证步骤与只读对比探测：\n"
+                f"{overview_text}"
+            ),
+        },
+    ]
+
+    llm_calls = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    agent_turns = 0
+    tool_calls = 0
+    parse_failures = 0
+    completed = False
+    used_fallback = False
+    agent_summary = ""
+    next_steps: list[str] = []
+
+    turn_budget = max(1, int(max_turns))
+    for turn in range(1, turn_budget + 1):
+        _cancelled()
+        pct = 25 + int((turn / turn_budget) * 65)
+        _progress("webapi_react", pct, f"自主 Web/API 规划与取证第 {turn}/{turn_budget} 轮")
+
+        windowed = _window_messages(messages)
+        for msg in windowed:
+            assert_no_credentials(str(msg.get("content") or ""), canaries=all_canaries)
+
+        req = ProviderRequest(
+            model=model_name,
+            tier="WORKER",
+            messages=windowed,
+            tools=(),
+            temperature=0.1,
+            max_tokens=1100,
+        )
+
+        called_this_turn = False
+        p_tok = 0
+        c_tok = 0
+        try:
+            if provider_override is not None:
+                resp = provider_override.call(req)
+            else:
+                assert runtime_config is not None
+                wcfg = runtime_config.llm.worker
+                with OpenAICompatibleProvider(
+                    base_url=wcfg.base_url,
+                    api_key=wcfg.api_key,
+                    timeout_s=25.0,
+                ) as prov:
+                    resp = prov.call(req)
+            called_this_turn = True
+            llm_calls += 1
+            agent_turns += 1
+            p_tok = int(getattr(resp, "prompt_tokens", 0) or 0)
+            c_tok = int(getattr(resp, "completion_tokens", 0) or 0)
+            prompt_tokens += p_tok
+            completion_tokens += c_tok
+
+            raw_text = (getattr(resp, "content", "") or "").strip()
+            if not raw_text:
+                raise ValueError("empty LLM response")
+            assert_no_credentials(raw_text, canaries=all_canaries)
+            parsed = json.loads(strip_json_fence(raw_text))
+            if not isinstance(parsed, dict):
+                raise ValueError("response is not a JSON object")
+        except CredentialLeakError:
+            if called_this_turn:
+                _charge_webapi_agent_budget(
+                    db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="FAILED"
+                )
+            used_fallback = True
+            break
+        except (LLMRouterError, LLMTransientError, OSError):
+            if called_this_turn:
+                _charge_webapi_agent_budget(
+                    db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="FAILED"
+                )
+            used_fallback = True
+            break
+        except (ValueError, TypeError):
+            if called_this_turn:
+                _charge_webapi_agent_budget(
+                    db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="FAILED"
+                )
+            parse_failures += 1
+            if parse_failures >= 2:
+                used_fallback = True
+                break
+            messages.append({"role": "assistant", "content": "{}"})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "输出不是合法 JSON 对象，请严格按 schema 输出单个 JSON 对象。",
+                }
+            )
+            continue
+
+        action = str(parsed.get("action") or "").strip()
+        if action not in _ALLOWED_WEBAPI_ACTIONS:
+            _charge_webapi_agent_budget(
+                db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="FAILED"
+            )
+            parse_failures += 1
+            if parse_failures >= 2:
+                used_fallback = True
+                break
+            messages.append({"role": "assistant", "content": raw_text[:600]})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"未知 action={action!r}；仅可使用 list_endpoints / inspect_endpoint / "
+                        "list_findings / list_principals / probe_readonly / "
+                        "propose_hypothesis / finish。"
+                    ),
+                }
+            )
+            continue
+
+        parse_failures = 0
+        _charge_webapi_agent_budget(
+            db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="OK"
+        )
+        thought = str(parsed.get("thought") or "").strip()[:300]
+
+        if action == "finish":
+            agent_summary = str(parsed.get("summary") or thought).strip()[:500]
+            raw_next = parsed.get("next_steps")
+            if isinstance(raw_next, list):
+                next_steps = [str(s).strip()[:160] for s in raw_next[:6] if str(s).strip()]
+            step_rec = {
+                "turn": turn,
+                "thought": thought[:240],
+                "action": "finish",
+                "args": {"hypotheses_proposed": len(toolbox.hypothesis_ids)},
+                "observation_preview": agent_summary[:200],
+            }
+            try:
+                _record_webapi_agent_step(db, task_id, payload=step_rec, canaries=all_canaries)
+            except CredentialLeakError:
+                used_fallback = True
+                break
+            completed = True
+            break
+
+        args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+        try:
+            obs = toolbox.dispatch(action, args)
+            obs_json = json.dumps(obs, ensure_ascii=False)
+            assert_no_credentials(obs_json, canaries=all_canaries)
+        except CredentialLeakError:
+            used_fallback = True
+            break
+
+        tool_calls += 1
+        step_rec = {
+            "turn": turn,
+            "thought": thought[:240],
+            "action": action,
+            "args": {str(k)[:40]: str(v)[:120] for k, v in list(args.items())[:5]},
+            "observation_preview": obs_json[:200],
+        }
+        try:
+            _record_webapi_agent_step(db, task_id, payload=step_rec, canaries=all_canaries)
+        except CredentialLeakError:
+            used_fallback = True
+            break
+
+        messages.append({"role": "assistant", "content": raw_text[:1000]})
+        messages.append(
+            {
+                "role": "user",
+                "content": f"工具 `{action}` 返回结果：\n{obs_json[:4500]}",
+            }
+        )
+
+    if not completed:
+        used_fallback = True
+        if not toolbox.hypothesis_ids:
+            _run_offline_strategy(toolbox)
+        if not agent_summary:
+            agent_summary = "模型调用中断或触及安全降级条件，已切换离线优先级策略生成候选假设。"
+
+    audit_mode = "offline_fallback" if used_fallback else "autonomous_live"
+    return {
+        "task_id": task_id,
+        "audit_mode": audit_mode,
+        "agent_turns": agent_turns,
+        "tool_calls": tool_calls,
+        "probes_sent": toolbox.probes_sent,
+        "hypotheses_proposed": len(toolbox.hypothesis_ids),
+        "hypothesis_ids": toolbox.hypothesis_ids,
+        "agent_summary": agent_summary,
+        "next_steps": next_steps,
+        "llm_calls": llm_calls,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+    }
