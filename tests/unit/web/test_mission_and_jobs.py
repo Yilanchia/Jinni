@@ -699,5 +699,177 @@ def test_run_autonomous_webapi_endpoint_and_chat_action(tmp_path: Path) -> None:
     assert "insertAdjacentHTML" not in js_src
 
 
+def test_greybox_autonomous_mission_chains_source_and_webapi_with_coverage_api(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "grey_repo"
+    src_dir.mkdir()
+    (src_dir / "app.py").write_text(
+        "@app.get('/public/health')\n"
+        "def health():\n"
+        "    return {'ok': True}\n\n"
+        "@app.get('/api/v1/orders/{order_id}')\n"
+        "def get_order(order_id: str):\n"
+        "    return {'order_id': order_id, 'receiver_phone': '13800138000'}\n",
+        encoding="utf-8",
+    )
+
+    cas = Cas(tmp_path / "blobs")
+    idgen = UlidIdGen(SystemClock())
+
+    class _ChainEgress:
+        def execute(self, req: ExecuteRequest) -> ExecuteReceipt:
+            if str(req.url).endswith("/1001"):
+                code = 200
+                body = b'{"order_id":"1001","owner":"user_a","receiver_phone":"13800138000"}'
+            else:
+                code = 404
+                body = b'{"error":"not found"}'
+            sha = cas.put(body)
+            return ExecuteReceipt(
+                intent_id=req.intent_id,
+                outcome=Outcome.OK,
+                status_code=code,
+                response_headers_sanitized={"content-type": "application/json"},
+                evidence_id=idgen.new_id("ev"),
+                evidence_sha256=sha,
+                elapsed_ms=2,
+                attempt=1,
+            )
+
+    class _HybridChainProvider:
+        def __init__(self) -> None:
+            self.src_turn = 0
+            self.web_turn = 0
+            self.hyp_id = ""
+            self.order_eid = ""
+            self.web_saw_health_coverage = False
+
+        def call(self, req: Any) -> LLMResponse:
+            sys_prompt = str(req.messages[0]["content"])
+            if "read_code_slice" in sys_prompt:
+                self.src_turn += 1
+                if self.src_turn == 1:
+                    body = {
+                        "thought": "源码阶段先标记 /public/health 为公开健康端点",
+                        "action": "record_coverage",
+                        "args": {
+                            "asset_key": "GET 127.0.0.1:8000 /public/health",
+                            "tried": "source_ast_review",
+                            "result": "none",
+                            "note": "仅返回 ok=True",
+                        },
+                    }
+                else:
+                    body = {
+                        "thought": "输出 /api/v1/orders/{id} 静态源码疑似线索",
+                        "action": "finish",
+                        "summary": "发现 1 条待动态验证订单越权线索，已跳过公开接口。",
+                        "findings": [
+                            {
+                                "method": "GET",
+                                "path_template": "/api/v1/orders/{id}",
+                                "rel_path": "app.py",
+                                "line": 6,
+                                "vuln_class": "BOLA",
+                                "title": "白盒阶段：/api/v1/orders/{id} 缺鉴权线索",
+                                "reasoning_summary": "app.py:6 返回 receiver_phone 且无属主校验。",
+                                "unverified_boundaries": ["需动态差分实证"],
+                                "questions_for_human": ["请补充动态四点差分验证"],
+                            }
+                        ],
+                    }
+            else:
+                self.web_turn += 1
+                if self.web_turn == 1:
+                    ov = json.loads(str(req.messages[1]["content"]).split("\n", 1)[-1])
+                    cov = ov.get("coverage_summary") or {}
+                    if "GET 127.0.0.1:8000 /public/health" in (cov.get("by_asset") or {}):
+                        self.web_saw_health_coverage = True
+                    eps = ov["endpoints_preview"]["endpoints"]
+                    self.order_eid = str(eps[0]["endpoint_node_id"])
+                    body = {
+                        "thought": "排序第一为高敏订单接口，立即建立 BOLA 待验证假设",
+                        "action": "propose_hypothesis",
+                        "args": {
+                            "endpoint_node_id": self.order_eid,
+                            "vuln_class": "BOLA",
+                            "title": "黑盒接力：GET /api/v1/orders/{id} BOLA 实证",
+                            "rationale": "继承白盒线索并调度独立 Verifier 实证",
+                            "risk": "READ_ONLY",
+                            "sample_id": "1001",
+                        },
+                    }
+                elif self.web_turn == 2:
+                    obs = json.loads(str(req.messages[-1]["content"]).split("返回结果：\n", 1)[-1])
+                    self.hyp_id = str(obs["hypothesis_id"])
+                    body = {
+                        "thought": "调用独立 Verifier 完成四点差分实证",
+                        "action": "verify_hypothesis",
+                        "args": {"hypothesis_id": self.hyp_id},
+                    }
+                else:
+                    body = {
+                        "thought": "白到黑融合验证已完成",
+                        "action": "finish",
+                        "summary": "白盒标记误报后黑盒自动验证 CONFIRMED。",
+                        "next_steps": [],
+                    }
+            return LLMResponse(
+                content=json.dumps(body, ensure_ascii=False),
+                prompt_tokens=70,
+                completion_tokens=25,
+                model=req.model,
+            )
+
+    prov = _HybridChainProvider()
+    app = create_app(tmp_path, audit_provider=prov, egress_override=_ChainEgress())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        launch_resp = client.post(
+            "/api/missions/launch",
+            headers=HEADERS,
+            json={
+                "mission_type": "greybox_autonomous",
+                "task_name": "greybox-chain-e2e",
+                "target_host": "127.0.0.1:8000",
+                "source_dir": str(src_dir),
+            },
+        )
+        assert launch_resp.status_code == 200
+        launched = launch_resp.json()
+        tid = launched["task_id"]
+        job_id = launched["job"]["job_id"]
+
+        final_job = None
+        for _ in range(60):
+            jr = client.get(f"/api/jobs/{job_id}")
+            assert jr.status_code == 200
+            final_job = jr.json()
+            if final_job["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+                break
+            time.sleep(0.05)
+
+        assert final_job is not None and final_job["status"] == "COMPLETED"
+        r = final_job["result"]
+        assert r["audit_mode"] == "autonomous_live"
+        assert r["source_audit_mode"] == "autonomous_live"
+        assert r["verifications_run"] == 1
+        assert r["confirmed_count"] == 1
+        assert prov.web_saw_health_coverage is True
+
+        cov_resp = client.get(f"/api/tasks/{tid}/coverage")
+        assert cov_resp.status_code == 200
+        cov_data = cov_resp.json()
+        assert cov_data["total_notes"] >= 2
+        order_cov = cov_data["by_asset"]["GET 127.0.0.1:8000 /api/v1/orders/{id}"]
+        assert order_cov["result"] == "verified"
+
+        findings = [
+            f for f in client.get("/api/findings").json()["findings"] if f["task_id"] == tid
+        ]
+        assert any(f["status"] == "CONFIRMED" for f in findings)
+
+
+
 
 

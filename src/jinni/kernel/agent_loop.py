@@ -29,6 +29,7 @@ from jinni.common.json_util import strip_json_fence
 from jinni.contracts.artifact import MAX_SPAN_LINES
 from jinni.contracts.ledger import BudgetCharge
 from jinni.contracts.llm import LLMRouterError, LLMTransientError
+from jinni.kernel.coverage import query_coverage, record_coverage_note
 from jinni.ledger import budget
 from jinni.ledger.budget import BudgetLevel
 from jinni.ledger.errors import BudgetNotFound
@@ -52,12 +53,14 @@ _ALLOWED_AGENT_ACTIONS: frozenset[str] = frozenset(
         "get_file_summary",
         "read_code_slice",
         "search_symbol",
+        "record_coverage",
+        "get_coverage",
         "finish",
     }
 )
 
 _AGENT_SYSTEM_PROMPT = (
-    "你是 Jinni 本地安全研究平台的自主源码调查智能体，"
+    "你是 Jinni 本地授权安全研究平台的自主源码调查智能体，"
     "采用 ReAct（思考 -> 工具取证 -> 观察 -> 收敛）"
     "工作模式对授权代码库进行越权/未授权（BOLA/BFLA/UNAUTH）深度审计。\n"
     "可用只读工具如下（单轮只能调用 1 个工具，或调用 finish 结束调查）：\n"
@@ -66,7 +69,10 @@ _AGENT_SYSTEM_PROMPT = (
     '3. "get_file_summary": {"rel_path": "<相对文件路径>"}\n'
     '4. "read_code_slice": {"rel_path": "<相对文件路径>", "start_line": 1, "end_line": 80}\n'
     '5. "search_symbol": {"query": "<符号或关键字>", "limit": 20}\n'
-    '6. "finish": {"summary": "<全局中文审计摘要>", "findings": [{'
+    '6. "record_coverage": {"asset_key": "<路由/文件标识>", "tried": "<尝试摘要>", '
+    '"result": "observed"|"lead"|"none"|"skip", "evidence_ref": "<可选>", "note": "<可选>"}\n'
+    '7. "get_coverage": {"asset_filter": "<可选过滤>", "limit": 30}\n'
+    '8. "finish": {"summary": "<全局中文审计摘要>", "findings": [{'
     '"method": "GET", "path_template": "/...", "rel_path": "<文件路径>", "line": 1, '
     '"vuln_class": "BOLA"|"BFLA"|"UNAUTH", "title": "<简洁中文标题>", '
     '"reasoning_summary": "<结合跨文件切片与行号的依据>", '
@@ -383,6 +389,7 @@ def run_autonomous_source_agent(
         "total_symbols": toolbox.total_symbols,
         "routes_preview": toolbox.list_routes(limit=15),
         "files_preview": toolbox.list_files(limit=20),
+        "coverage_summary": query_coverage(db, task_id, limit=15),
     }
     overview_text = json.dumps(overview_payload, ensure_ascii=False)
     assert_no_credentials(_AGENT_SYSTEM_PROMPT, canaries=all_canaries)
@@ -534,7 +541,8 @@ def run_autonomous_source_agent(
                     "role": "user",
                     "content": (
                         f"未知 action={action!r}；仅可使用 list_files / list_routes / "
-                        "get_file_summary / read_code_slice / search_symbol / finish。"
+                        "get_file_summary / read_code_slice / search_symbol / "
+                        "record_coverage / get_coverage / finish。"
                     ),
                 }
             )
@@ -571,12 +579,35 @@ def run_autonomous_source_agent(
 
         args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
         try:
-            obs = toolbox.dispatch(action, args)
+            if action == "record_coverage":
+                obs = record_coverage_note(
+                    db,
+                    task_id=task_id,
+                    asset_key=str(args.get("asset_key") or ""),
+                    tried=str(args.get("tried") or ""),
+                    result=str(args.get("result") or "observed"),
+                    evidence_ref=str(args.get("evidence_ref") or ""),
+                    note=str(args.get("note") or ""),
+                    source="agent",
+                    canaries=all_canaries,
+                )
+            elif action == "get_coverage":
+                obs = query_coverage(
+                    db,
+                    task_id,
+                    asset_filter=str(args.get("asset_filter") or ""),
+                    limit=int(args.get("limit", 30)),
+                )
+            else:
+                obs = toolbox.dispatch(action, args)
             obs_json = json.dumps(obs, ensure_ascii=False)
             assert_no_credentials(obs_json, canaries=all_canaries)
         except CredentialLeakError:
             used_fallback = True
             break
+        except (ValueError, TypeError) as exc:
+            obs = {"error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+            obs_json = json.dumps(obs, ensure_ascii=False)
 
         tool_calls += 1
         step_rec = {

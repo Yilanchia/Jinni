@@ -44,6 +44,7 @@ from jinni.contracts.llm import LLMRouterError, LLMTransientError
 from jinni.gateway.port import EgressPort
 from jinni.gateway.server import compute_http_request_digest
 from jinni.graph.ptg import create_hypothesis
+from jinni.kernel.coverage import query_coverage, record_coverage_note
 from jinni.kernel.orchestrator import (
     Orchestrator,
     _load_body_from_cas,
@@ -73,6 +74,8 @@ _ALLOWED_WEBAPI_ACTIONS: frozenset[str] = frozenset(
         "probe_readonly",
         "propose_hypothesis",
         "verify_hypothesis",
+        "record_coverage",
+        "get_coverage",
         "finish",
     }
 )
@@ -80,11 +83,20 @@ _SAFE_RESPONSE_HEADERS: frozenset[str] = frozenset(
     {"content-type", "cache-control", "x-request-id", "location"}
 )
 _PATH_PLACEHOLDER_RE = re.compile(r"\{([^}]+)\}")
+_SENSITIVE_PATH_KW_RE = re.compile(
+    r"(?:admin|billing|invoice|order|account|profile|user|export|secret|internal|debug)",
+    re.IGNORECASE,
+)
+_COVERED_RESULTS: frozenset[str] = frozenset({"none", "skip", "verified"})
+_WRITE_HTTP_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 _WEBAPI_AGENT_SYSTEM_PROMPT = (
-    "你是 Jinni 本地授权安全研究平台的自主 Web/API 动态规划智能体，采用 ReAct 多轮取证模式。\n"
+    "你是 Jinni 本地授权安全研究平台（防御性访问控制与越权审计引擎）的自主规划智能体，"
+    "采用 ReAct 多轮取证模式。\n"
+    "所有目标均已通过作用域校验与书面授权，只读探针与差分实证由网关与隔离金库受控执行。\n"
     "你只能在以下白名单工具中单轮选择 1 个调用，或调用 finish 结束：\n"
-    '1. "list_endpoints": {"filter_text": "<可选过滤关键字>", "limit": 30}\n'
+    '1. "list_endpoints": {"filter_text": "<可选过滤关键字>", "limit": 30}'
+    "（已按攻击面排序分降序，score 仅用于聚焦优先级而非漏洞定性）\n"
     '2. "inspect_endpoint": {"endpoint_node_id": "<node_id>"}\n'
     '3. "list_findings": {"status": "<可选状态>", "limit": 20}\n'
     '4. "list_principals": {}\n'
@@ -97,16 +109,55 @@ _WEBAPI_AGENT_SYSTEM_PROMPT = (
     '7. "verify_hypothesis": {"hypothesis_id": "<hyp_id>"} '
     "（调度独立 Verifier 执行四点差分回放实证并返回真实 Verdict；"
     "STATE_MUTATING 写端点将被保守拒绝发包并转 INDETERMINATE）\n"
-    '8. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
-    "严格铁律：\n"
-    "- 绝不可宣称 CONFIRMED；漏洞实证必须留给独立 Verifier 或人工写操作审批。\n"
+    '8. "record_coverage": {"asset_key": "<端点 canonical_key>", "tried": "<尝试摘要>", '
+    '"result": "observed"|"lead"|"verified"|"none"|"skip"|"blocked"|"error", '
+    '"evidence_ref": "<可选>", "note": "<可选>"}\n'
+    '9. "get_coverage": {"asset_filter": "<可选过滤>", "limit": 30}\n'
+    '10. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
+    "聚焦与止损纪律：\n"
+    "- 绝不可直接宣称 CONFIRMED；漏洞实证必须留给 verify_hypothesis 或人工写操作审批。\n"
+    "- 优先从 surface_score 最高且 coverage_status 为 untested 的端点切入，"
+    "一次聚焦一条假设推进。\n"
+    '- 同一端点连续 2 次探测/验证无新进展，立刻调用 record_coverage(..., result="skip") '
+    "记录卡点并换向。\n"
     "- probe_readonly 仅允许 GET/HEAD/OPTIONS；写端点请直接调用 propose_hypothesis"
     '（risk="STATE_MUTATING"）。\n'
-    "- 对怀疑越权的只读端点，优先对比属主主体、跨主体（user_b）与 anon 的返回状态与字段差异。\n"
     "- 每一轮严格只输出单个合法 JSON 对象：\n"
     '  工具轮：{"thought": "<分析与策略>", "action": "<tool_name>", "args": {...}}\n'
     '  或结束轮：{"thought": "<总结>", "action": "finish", "summary": "...", "next_steps": [...]}'
 )
+
+
+def score_endpoint_surface(
+    ep: dict[str, Any], *, coverage_by_asset: dict[str, Any]
+) -> tuple[int, list[str]]:
+    """确定性攻击面价值排序分（仅用于优先级排序，不代表漏洞裁决）。"""
+    score = 0
+    signals: list[str] = []
+    sh = ep.get("source_hints")
+    if isinstance(sh, dict) and sh.get("missing_auth_hint"):
+        score += 40
+        signals.append("missing_auth_hint")
+    path_t = str(ep.get("path_template") or "")
+    if "{id" in path_t:
+        score += 25
+        signals.append("has_object_id")
+    if ep.get("response_field_pointers"):
+        score += 20
+        signals.append("sensitive_fields")
+    if _SENSITIVE_PATH_KW_RE.search(path_t):
+        score += 15
+        signals.append("sensitive_path")
+    method = str(ep.get("method") or "GET").upper()
+    if method in _WRITE_HTTP_METHODS:
+        score += 10
+        signals.append("state_mutating_surface")
+    ckey = str(ep.get("canonical_key") or "")
+    cov = coverage_by_asset.get(ckey)
+    if isinstance(cov, dict) and str(cov.get("result") or "") in _COVERED_RESULTS:
+        score -= 30
+        signals.append("already_covered")
+    return score, signals
 
 
 def _next_step_seq(db_path: Path, task_id: str) -> int:
@@ -231,6 +282,7 @@ class WebApiToolbox:
     def list_endpoints(self, *, filter_text: str = "", limit: int = 30) -> dict[str, Any]:
         cap = max(1, min(60, int(limit)))
         needle = str(filter_text or "").strip().lower()
+        coverage_by_asset = query_coverage(self._db, self._task_id)["by_asset"]
         rows = read_all(
             self._db,
             "SELECT node_id, canonical_key, attrs_json, trust FROM ekg_nodes"
@@ -244,23 +296,29 @@ class WebApiToolbox:
             if needle and needle not in ckey.lower():
                 continue
             src_hints = attrs.get("source_hints") if isinstance(attrs, dict) else None
-            items.append(
-                {
-                    "endpoint_node_id": str(row["node_id"]),
-                    "canonical_key": ckey,
-                    "method": str(attrs.get("method") or "GET").upper(),
-                    "host": str(attrs.get("host") or ""),
-                    "path_template": str(attrs.get("path_template") or ""),
-                    "trust": str(row["trust"]),
-                    "response_field_pointers": list(
-                        (attrs.get("response_field_pointers") or [])[:8]
-                    ),
-                    "source_hints": src_hints if isinstance(src_hints, dict) else {},
-                }
+            cov = coverage_by_asset.get(ckey)
+            ep_entry: dict[str, Any] = {
+                "endpoint_node_id": str(row["node_id"]),
+                "canonical_key": ckey,
+                "method": str(attrs.get("method") or "GET").upper(),
+                "host": str(attrs.get("host") or ""),
+                "path_template": str(attrs.get("path_template") or ""),
+                "trust": str(row["trust"]),
+                "response_field_pointers": list(
+                    (attrs.get("response_field_pointers") or [])[:8]
+                ),
+                "source_hints": src_hints if isinstance(src_hints, dict) else {},
+                "coverage_status": str(cov.get("result") or "untested") if cov else "untested",
+            }
+            s_score, s_signals = score_endpoint_surface(
+                ep_entry, coverage_by_asset=coverage_by_asset
             )
-            if len(items) >= cap:
-                break
-        res = {"total_listed": len(items), "endpoints": items}
+            ep_entry["surface_score"] = s_score
+            ep_entry["surface_signals"] = s_signals
+            items.append(ep_entry)
+
+        items.sort(key=lambda e: (-int(e["surface_score"]), str(e["canonical_key"])))
+        res = {"total_listed": min(len(items), cap), "endpoints": items[:cap]}
         self._scan(res)
         return res
 
@@ -461,6 +519,18 @@ class WebApiToolbox:
             "body_preview": body_text[:1200],
         }
         self._scan(obs)
+        with contextlib.suppress(ValueError):
+            record_coverage_note(
+                self._db,
+                task_id=self._task_id,
+                asset_key=str(row["canonical_key"]),
+                tried=f"probe_readonly:{clean_prin}",
+                result="observed" if exec_rcp.outcome is Outcome.OK else "blocked",
+                evidence_ref=str(exec_rcp.evidence_id or ""),
+                note=f"status={exec_rcp.status_code}",
+                source="auto",
+                canaries=self._canaries,
+            )
         return obs
 
     def propose_hypothesis(
@@ -791,7 +861,51 @@ class WebApiToolbox:
             "questions_for_human": list(verdict.questions_for_human),
         }
         self._scan(obs)
+        asset_key = str(detail.get("endpoint_key") or hid)
+        cov_result = (
+            "verified"
+            if verdict.status is FindingStatus.CONFIRMED
+            else ("none" if verdict.status is FindingStatus.RETRACTED else "blocked")
+        )
+        with contextlib.suppress(ValueError):
+            record_coverage_note(
+                self._db,
+                task_id=self._task_id,
+                asset_key=asset_key,
+                tried=f"verify_hypothesis:{hid}",
+                result=cov_result,
+                evidence_ref=str(fid or hid),
+                note=f"status={verdict.status.value}",
+                source="auto",
+                canaries=self._canaries,
+            )
         return obs
+
+    def record_coverage(
+        self,
+        *,
+        asset_key: str,
+        tried: str,
+        result: str = "observed",
+        evidence_ref: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        return record_coverage_note(
+            self._db,
+            task_id=self._task_id,
+            asset_key=asset_key,
+            tried=tried,
+            result=result,
+            evidence_ref=evidence_ref,
+            note=note,
+            source="agent",
+            canaries=self._canaries,
+        )
+
+    def get_coverage(self, *, asset_filter: str = "", limit: int = 30) -> dict[str, Any]:
+        res = query_coverage(self._db, self._task_id, asset_filter=asset_filter, limit=limit)
+        self._scan(res)
+        return res
 
     def dispatch(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -834,6 +948,19 @@ class WebApiToolbox:
             if action == "verify_hypothesis":
                 return self.verify_hypothesis(
                     hypothesis_id=str(args.get("hypothesis_id") or "")
+                )
+            if action == "record_coverage":
+                return self.record_coverage(
+                    asset_key=str(args.get("asset_key") or ""),
+                    tried=str(args.get("tried") or ""),
+                    result=str(args.get("result") or "observed"),
+                    evidence_ref=str(args.get("evidence_ref") or ""),
+                    note=str(args.get("note") or ""),
+                )
+            if action == "get_coverage":
+                return self.get_coverage(
+                    asset_filter=str(args.get("asset_filter") or ""),
+                    limit=int(args.get("limit", 30)),
                 )
             raise ValueError(f"unsupported action: {action!r}")
         except CredentialLeakError:
@@ -1035,6 +1162,7 @@ def run_autonomous_webapi_agent(
         "principals": toolbox.list_principals(),
         "endpoints_preview": toolbox.list_endpoints(limit=15),
         "existing_findings": toolbox.list_findings(limit=10),
+        "coverage_summary": toolbox.get_coverage(limit=15),
     }
     overview_text = json.dumps(overview, ensure_ascii=False)
     assert_no_credentials(_WEBAPI_AGENT_SYSTEM_PROMPT, canaries=all_canaries)
@@ -1159,7 +1287,8 @@ def run_autonomous_webapi_agent(
                     "content": (
                         f"未知 action={action!r}；仅可使用 list_endpoints / inspect_endpoint / "
                         "list_findings / list_principals / probe_readonly / "
-                        "propose_hypothesis / verify_hypothesis / finish。"
+                        "propose_hypothesis / verify_hypothesis / record_coverage / "
+                        "get_coverage / finish。"
                     ),
                 }
             )

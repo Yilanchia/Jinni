@@ -28,6 +28,7 @@ from jinni.contracts.ledger import BudgetLimits
 from jinni.eval.harness import run_eval
 from jinni.gateway.vault import SessionVault
 from jinni.graph.ekg import EkgStore
+from jinni.kernel.coverage import query_coverage
 from jinni.kernel.orchestrator import register_artifact
 from jinni.kernel.resolution import UNRESOLVED_INTENT, resolve_finding
 from jinni.kernel.source_worker import run_source_audit_mission
@@ -1126,8 +1127,10 @@ def create_app(
             if not isinstance(body, dict):
                 raise ValueError("mission payload must be an object")
             mission_type = str(body.get("mission_type") or "source_audit").strip()
-            if mission_type not in ("source_audit", "webapi_src"):
-                raise ValueError("mission_type must be source_audit or webapi_src")
+            if mission_type not in ("source_audit", "webapi_src", "greybox_autonomous"):
+                raise ValueError(
+                    "mission_type must be source_audit, webapi_src, or greybox_autonomous"
+                )
             task_name = str(body.get("task_name") or "").strip()[:120]
             target_host = str(body.get("target_host") or "").strip().lower()[:120]
             if not task_name or not target_host or "://" in target_host:
@@ -1161,9 +1164,13 @@ def create_app(
             max_rps = float(body.get("max_rps", 3.0))
             if not 0.1 <= max_rps <= 5.0:
                 raise ValueError("max_rps must be in [0.1, 5.0]")
+            hostname = target_host.rsplit(":", 1)[0] if ":" in target_host else target_host
+            default_scheme = "http" if hostname in ("127.0.0.1", "::1", "localhost") else "https"
+            mission_scheme = str(body.get("scheme") or default_scheme).strip().lower()
+            if mission_scheme not in ("https", "http"):
+                raise ValueError("scheme must be https or http")
             scan(body)
 
-            hostname = target_host.rsplit(":", 1)[0] if ":" in target_host else target_host
             allowed_ports: tuple[int, ...] = ()
             if ":" in target_host:
                 allowed_ports = (int(target_host.rsplit(":", 1)[1]),)
@@ -1296,8 +1303,38 @@ def create_app(
                     )
                     eval_passed = rep.thresholds_passed
 
+                webapi_res: dict[str, Any] = {}
+                has_gw = egress_override is not None or (
+                    runtime_config is not None and bool(runtime_config.gateway_url)
+                )
+                run_webapi_chain = mission_type == "greybox_autonomous" or (
+                    mission_type == "webapi_src" and has_gw
+                )
+                if run_webapi_chain:
+                    handle.update("webapi_chain", 72, "白到黑融合：启动自主 Web/API 规划与闭环验证")
+                    webapi_res = _execute_webapi_autonomous(
+                        tid,
+                        scheme=mission_scheme,
+                        max_turns=8,
+                        max_probes=10,
+                        can_probe=has_gw,
+                        handle=handle,
+                    )
+
                 handle.check_cancelled()
-                next_state = "COMPLETED" if mission_type == "source_audit" else "PAUSED"
+                all_fids = list(
+                    dict.fromkeys(
+                        [
+                            *audit_summary["finding_ids"],
+                            *(webapi_res.get("finding_ids") or []),
+                        ]
+                    )
+                )
+                next_state = (
+                    "COMPLETED"
+                    if mission_type in ("source_audit", "greybox_autonomous")
+                    else "PAUSED"
+                )
                 ts_end = SystemClock().now_ms()
                 summary = {
                     "task_id": tid,
@@ -1308,11 +1345,20 @@ def create_app(
                     "files_indexed": audit_summary["files_indexed"],
                     "symbols_indexed": audit_summary["symbols_indexed"],
                     "candidates_analyzed": audit_summary["candidates_analyzed"],
-                    "findings_created": audit_summary["findings_created"],
-                    "finding_ids": audit_summary["finding_ids"],
-                    "audit_mode": audit_summary["audit_mode"],
-                    "agent_turns": audit_summary.get("agent_turns", 0),
-                    "tool_calls": audit_summary.get("tool_calls", 0),
+                    "findings_created": len(all_fids)
+                    if all_fids
+                    else audit_summary["findings_created"],
+                    "finding_ids": all_fids,
+                    "audit_mode": webapi_res.get("audit_mode") or audit_summary["audit_mode"],
+                    "source_audit_mode": audit_summary["audit_mode"],
+                    "agent_turns": audit_summary.get("agent_turns", 0)
+                    + int(webapi_res.get("agent_turns", 0)),
+                    "tool_calls": audit_summary.get("tool_calls", 0)
+                    + int(webapi_res.get("tool_calls", 0)),
+                    "probes_sent": int(webapi_res.get("probes_sent", 0)),
+                    "hypotheses_proposed": int(webapi_res.get("hypotheses_proposed", 0)),
+                    "verifications_run": int(webapi_res.get("verifications_run", 0)),
+                    "confirmed_count": int(webapi_res.get("confirmed_count", 0)),
                     "eval_passed": eval_passed,
                     "next_state": next_state,
                 }
@@ -1549,6 +1595,64 @@ def create_app(
             }
         )
 
+    def _execute_webapi_autonomous(
+        task_id: str,
+        *,
+        scheme: str,
+        max_turns: int,
+        max_probes: int,
+        can_probe: bool,
+        handle: JobHandle,
+    ) -> dict[str, Any]:
+        if egress_override is not None:
+            return run_autonomous_webapi_agent(
+                db,
+                cas_dir=root / "blobs",
+                task_id=task_id,
+                egress=egress_override,
+                runtime_config=runtime_config,
+                provider_override=audit_provider,
+                scheme=scheme,
+                canaries=all_canaries(),
+                max_turns=max_turns,
+                max_probes=max_probes,
+                on_progress=handle.update,
+                check_cancelled=handle.check_cancelled,
+            )
+        if can_probe and runtime_config is not None:
+            from jinni.kernel.runtime import build_runtime
+
+            with build_runtime(runtime_config) as rt:
+                rt.bind_task(task_id)
+                return run_autonomous_webapi_agent(
+                    db,
+                    cas_dir=root / "blobs",
+                    task_id=task_id,
+                    egress=rt.egress,
+                    runtime_config=runtime_config,
+                    provider_override=audit_provider,
+                    scheme=scheme,
+                    canaries=all_canaries(),
+                    max_turns=max_turns,
+                    max_probes=max_probes,
+                    on_progress=handle.update,
+                    check_cancelled=handle.check_cancelled,
+                )
+        return run_autonomous_webapi_agent(
+            db,
+            cas_dir=root / "blobs",
+            task_id=task_id,
+            egress=None,
+            runtime_config=runtime_config,
+            provider_override=audit_provider,
+            scheme=scheme,
+            canaries=all_canaries(),
+            max_turns=max_turns,
+            max_probes=0,
+            on_progress=handle.update,
+            check_cancelled=handle.check_cancelled,
+        )
+
     @app.post("/api/tasks/{task_id}/run-autonomous")
     async def run_autonomous_job_route(task_id: str, request: Request) -> Response:
         readiness = compute_readiness(task_id)
@@ -1586,56 +1690,14 @@ def create_app(
         def _run_autonomous_job(handle: JobHandle) -> dict[str, Any]:
             handle.update("webapi_init", 15, "装载 EKG 资产图谱、主体角色与自主工具箱")
             handle.check_cancelled()
-
-            if egress_override is not None:
-                res = run_autonomous_webapi_agent(
-                    db,
-                    cas_dir=root / "blobs",
-                    task_id=task_id,
-                    egress=egress_override,
-                    runtime_config=runtime_config,
-                    provider_override=audit_provider,
-                    scheme=scheme,
-                    canaries=all_canaries(),
-                    max_turns=max_turns,
-                    max_probes=max_probes,
-                    on_progress=handle.update,
-                    check_cancelled=handle.check_cancelled,
-                )
-            elif can_probe and runtime_config is not None:
-                from jinni.kernel.runtime import build_runtime
-
-                with build_runtime(runtime_config) as rt:
-                    rt.bind_task(task_id)
-                    res = run_autonomous_webapi_agent(
-                        db,
-                        cas_dir=root / "blobs",
-                        task_id=task_id,
-                        egress=rt.egress,
-                        runtime_config=runtime_config,
-                        provider_override=audit_provider,
-                        scheme=scheme,
-                        canaries=all_canaries(),
-                        max_turns=max_turns,
-                        max_probes=max_probes,
-                        on_progress=handle.update,
-                        check_cancelled=handle.check_cancelled,
-                    )
-            else:
-                res = run_autonomous_webapi_agent(
-                    db,
-                    cas_dir=root / "blobs",
-                    task_id=task_id,
-                    egress=None,
-                    runtime_config=runtime_config,
-                    provider_override=audit_provider,
-                    scheme=scheme,
-                    canaries=all_canaries(),
-                    max_turns=max_turns,
-                    max_probes=0,
-                    on_progress=handle.update,
-                    check_cancelled=handle.check_cancelled,
-                )
+            res = _execute_webapi_autonomous(
+                task_id,
+                scheme=scheme,
+                max_turns=max_turns,
+                max_probes=max_probes,
+                can_probe=can_probe,
+                handle=handle,
+            )
 
             handle.check_cancelled()
             scan(res)
@@ -1681,5 +1743,12 @@ def create_app(
                     }
                 )
         return checked({"task_id": task_id, "steps": steps})
+
+    @app.get("/api/tasks/{task_id}/coverage")
+    def get_task_coverage(task_id: str) -> Response:
+        task_row = read_one(db, "SELECT 1 FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        return checked(query_coverage(db, task_id))
 
     return app

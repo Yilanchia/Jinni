@@ -51,7 +51,8 @@ _CHAT_SYSTEM_PROMPT = (
     '   - "export_finding": params={"task_id": "<task_id>", '
     '"finding_id": "<finding_id>", "format": "md"|"json"}\n'
     '   - "create_task": params={"name": "<name>", "allowed_hosts": ["host1"]}\n'
-    '   - "launch_mission": params={"mission_type": "source_audit"|"webapi_src", '
+    '   - "launch_mission": '
+    'params={"mission_type": "source_audit"|"webapi_src"|"greybox_autonomous", '
     '"task_name": "<name>", "target_host": "<host>", "source_dir": "<optional path>", '
     '"principals": ["user_a", "user_b"], "shared_tenancy": "NO"|"UNKNOWN"|"YES", '
     '"program_name": "<name>", "authorized_by": "local-operator", "max_rps": 3.0}\n'
@@ -319,7 +320,7 @@ def sanitize_actions(
             tname = str(raw_params.get("task_name") or "").strip()[:120]
             thost = str(raw_params.get("target_host") or "").strip().lower()[:120]
             if (
-                mtype not in ("source_audit", "webapi_src")
+                mtype not in ("source_audit", "webapi_src", "greybox_autonomous")
                 or not tname
                 or not thost
                 or "://" in thost
