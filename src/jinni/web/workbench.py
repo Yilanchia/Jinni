@@ -1655,4 +1655,31 @@ def create_app(
         job = job_manager.submit(task_id, "webapi_autonomous", _run_autonomous_job)
         return checked({"status": "launched", "task_id": task_id, "job": job})
 
+    @app.get("/api/tasks/{task_id}/agent-trace")
+    def get_agent_trace(task_id: str) -> Response:
+        task_row = read_one(db, "SELECT 1 FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        ev_rows = read_all(
+            db,
+            "SELECT event_id, ts, payload FROM events"
+            " WHERE task_id=? AND kind='AGENT_STEP' ORDER BY event_id ASC LIMIT 100",
+            (task_id,),
+        )
+        steps: list[dict[str, Any]] = []
+        for r in ev_rows:
+            try:
+                parsed = json.loads(str(r["payload"]))
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                steps.append(
+                    {
+                        "event_id": int(r["event_id"]),
+                        "ts": int(r["ts"]),
+                        **parsed,
+                    }
+                )
+        return checked({"task_id": task_id, "steps": steps})
+
     return app

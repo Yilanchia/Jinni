@@ -575,6 +575,7 @@ function formatJobResultSummary(result) {
     return (
       `\n自主轮次: ${result.agent_turns ?? 0} · 工具调用: ${result.tool_calls ?? 0}` +
       ` · 只读探针: ${result.probes_sent ?? 0} · 新建假设: ${result.hypotheses_proposed ?? 0}` +
+      ` · 独立实证: ${result.verifications_run ?? 0} · 已实证(CONFIRMED): ${result.confirmed_count ?? 0}` +
       ` · 模式: ${result.audit_mode || "offline"}`
     );
   }
@@ -663,6 +664,12 @@ function renderJobsPanel(jobs) {
     findingsBtn.type = "button";
     findingsBtn.addEventListener("click", () => switchView("findings"));
     row.append(findingsBtn);
+    if (String(job.kind || "").includes("autonomous") || String(job.kind || "").includes("source")) {
+      const traceBtn = el("button", "查看思考轨迹", "btn btn-sm");
+      traceBtn.type = "button";
+      traceBtn.addEventListener("click", () => openAgentTrace(traceBtn, job.task_id));
+      row.append(traceBtn);
+    }
     card.append(top, bar, msgNode, row);
     panel.append(card);
   }
@@ -1016,6 +1023,43 @@ async function sendChatMessage(rawText) {
     notice(e.message, true);
   } finally {
     sendBtn.disabled = false;
+  }
+}
+
+async function openAgentTrace(button, taskId) {
+  const request = ++sliceRequest;
+  previousFocus = document.activeElement;
+  $("drawer").hidden = false;
+  $("drawer").focus();
+  $("slice-locator").textContent = `AGENT_STEP 推理轨迹 · ${taskId}`;
+  $("slice-meta").textContent = "加载中…";
+  $("slice-text").textContent = "正在读取自主规划推理流水…";
+  if (button) button.disabled = true;
+  try {
+    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/agent-trace`);
+    if (request !== sliceRequest) return;
+    const steps = res.steps || [];
+    $("slice-meta").textContent = `共 ${steps.length} 步自主规划记录（已按脱敏规则过滤）`;
+    $("slice-text").replaceChildren();
+    if (!steps.length) {
+      $("slice-text").append(el("span", "该任务暂无自主规划 AGENT_STEP 记录。"));
+      return;
+    }
+    for (const s of steps) {
+      const line =
+        `[Turn ${s.turn ?? "?"}] action=${s.action || ""}\n` +
+        `  thought: ${s.thought || ""}\n` +
+        `  args: ${JSON.stringify(s.args || {})}\n` +
+        `  obs: ${s.observation_preview || ""}\n\n`;
+      $("slice-text").append(el("span", line));
+    }
+  } catch (e) {
+    if (request === sliceRequest) {
+      $("slice-meta").textContent = e.message;
+      $("slice-text").textContent = "思考轨迹暂不可用";
+    }
+  } finally {
+    if (button) button.disabled = false;
   }
 }
 

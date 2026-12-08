@@ -346,3 +346,142 @@ def test_webapi_agent_offline_strategy_and_cancel(tmp_path: Path) -> None:
         run_autonomous_webapi_agent(
             db, cas_dir=cas_dir, task_id=tid, scheme="http", check_cancelled=stop_now
         )
+
+
+def test_webapi_agent_closed_loop_verify_hypothesis_to_confirmed_and_write_blocked(
+    tmp_path: Path,
+) -> None:
+    db, cas_dir, tid, get_nid, patch_nid = _seed_webapi_task(tmp_path)
+    cas = Cas(cas_dir)
+    idgen = UlidIdGen(SystemClock())
+
+    class _ClosedLoopEgress:
+        def __init__(self) -> None:
+            self.requests: list[ExecuteRequest] = []
+
+        def execute(self, req: ExecuteRequest) -> ExecuteReceipt:
+            self.requests.append(req)
+            if str(req.url).endswith("/1001"):
+                code = 200
+                payload = {
+                    "order_id": 1001,
+                    "owner": "user_a",
+                    "receiver_phone": "13800138000",
+                }
+            else:
+                code = 404
+                payload = {"error": "not found"}
+            sha = cas.put(json.dumps(payload).encode("utf-8"))
+            return ExecuteReceipt(
+                intent_id=req.intent_id,
+                outcome=Outcome.OK,
+                status_code=code,
+                response_headers_sanitized={"content-type": "application/json"},
+                evidence_id=idgen.new_id("ev"),
+                evidence_sha256=sha,
+                elapsed_ms=3,
+                attempt=1,
+            )
+
+    egress = _ClosedLoopEgress()
+
+    class _VerifyLoopProvider:
+        def __init__(self) -> None:
+            self.turns = 0
+            self.last_hyp_id = ""
+            self.verdict_obs: list[str] = []
+
+        def call(self, req: Any) -> LLMResponse:
+            self.turns += 1
+            if len(req.messages) > 2:
+                obs_str = str(req.messages[-1]["content"])
+                if "hypothesis_id" in obs_str and "工具 `propose_hypothesis`" in obs_str:
+                    marker = obs_str.split("返回结果：\n", 1)[-1]
+                    self.last_hyp_id = str(json.loads(marker)["hypothesis_id"])
+                if "工具 `verify_hypothesis`" in obs_str:
+                    self.verdict_obs.append(obs_str)
+
+            if self.turns == 1:
+                body = {
+                    "thought": "为 GET /api/v2/orders/{id} 建立 BOLA 假设",
+                    "action": "propose_hypothesis",
+                    "args": {
+                        "endpoint_node_id": get_nid,
+                        "vuln_class": "BOLA",
+                        "title": "闭环测试：GET /api/v2/orders/{id} BOLA",
+                        "rationale": "准备触发独立 Verifier 四点差分验证",
+                        "risk": "READ_ONLY",
+                        "sample_id": "1001",
+                    },
+                }
+            elif self.turns == 2:
+                body = {
+                    "thought": "调度独立 Verifier 验证只读 BOLA 假设",
+                    "action": "verify_hypothesis",
+                    "args": {"hypothesis_id": self.last_hyp_id},
+                }
+            elif self.turns == 3:
+                body = {
+                    "thought": "为 PATCH 写端点建立 STATE_MUTATING 假设",
+                    "action": "propose_hypothesis",
+                    "args": {
+                        "endpoint_node_id": patch_nid,
+                        "vuln_class": "BOLA",
+                        "title": "闭环测试：PATCH /api/v2/orders/{id} 写越权候选",
+                        "rationale": "写方法不直接发包，提交独立 Verifier 保守冻结并待人工审批",
+                        "risk": "STATE_MUTATING",
+                        "sample_id": "1001",
+                    },
+                }
+            elif self.turns == 4:
+                body = {
+                    "thought": "尝试调 Verifier 处理写假设，应被保守拒绝发包",
+                    "action": "verify_hypothesis",
+                    "args": {"hypothesis_id": self.last_hyp_id},
+                }
+            else:
+                body = {
+                    "thought": "1 条实证 CONFIRMED，1 条写端点安全挂起",
+                    "action": "finish",
+                    "summary": "闭环完成：CONFIRMED=1，写端点保守挂起=1。",
+                    "next_steps": ["前往收件箱审批 PATCH 写验证"],
+                }
+            return LLMResponse(
+                content=json.dumps(body, ensure_ascii=False),
+                prompt_tokens=80,
+                completion_tokens=30,
+                model=req.model,
+            )
+
+    prov = _VerifyLoopProvider()
+    res = run_autonomous_webapi_agent(
+        db,
+        cas_dir=cas_dir,
+        task_id=tid,
+        egress=egress,
+        provider_override=prov,
+        scheme="http",
+    )
+
+    assert prov.turns == 5
+    assert res["audit_mode"] == "autonomous_live"
+    assert res["verifications_run"] == 2
+    assert res["confirmed_count"] == 1
+    assert len(res["finding_ids"]) == 2
+    # GET verification: 2 baseline probes + 3 four-point slots; PATCH sent 0
+    assert len(egress.requests) == 5
+    assert all(r.method == "GET" for r in egress.requests)
+    assert any('"status": "CONFIRMED"' in v for v in prov.verdict_obs)
+    assert any("WRITE_INTENT_UNKNOWN" in v for v in prov.verdict_obs)
+
+    f_rows = read_all(
+        db, "SELECT status, record_json FROM findings WHERE task_id=? ORDER BY created_at", (tid,)
+    )
+    assert len(f_rows) == 2
+    statuses = [str(r["status"]) for r in f_rows]
+    assert "CONFIRMED" in statuses and "INDETERMINATE" in statuses
+    confirmed_rec = json.loads(
+        next(str(r["record_json"]) for r in f_rows if str(r["status"]) == "CONFIRMED")
+    )
+    assert len(confirmed_rec["evidence_chain"]) == 3
+

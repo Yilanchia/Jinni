@@ -684,8 +684,16 @@ def test_run_autonomous_webapi_endpoint_and_chat_action(tmp_path: Path) -> None:
             read_all(db, "SELECT kind FROM events WHERE task_id=? AND kind='AGENT_STEP'", (tid,))
         ) == 4
 
+        trace_resp = client.get(f"/api/tasks/{tid}/agent-trace")
+        assert trace_resp.status_code == 200
+        trace_data = trace_resp.json()
+        assert trace_data["task_id"] == tid
+        assert len(trace_data["steps"]) == 4
+        assert trace_data["steps"][-1]["action"] == "finish"
+
     js_src = (STATIC / "workbench.js").read_text(encoding="utf-8")
     assert "runAutonomousFromChat" in js_src
+    assert "openAgentTrace" in js_src
     assert "innerHTML" not in js_src
     assert "outerHTML" not in js_src
     assert "insertAdjacentHTML" not in js_src
