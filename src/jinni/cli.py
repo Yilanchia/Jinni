@@ -19,6 +19,11 @@ from jinni.contracts.artifact import Artifact
 from jinni.contracts.enums import ArtifactKind, FindingStatus, Trust
 from jinni.contracts.finding import FindingRecord
 from jinni.contracts.ledger import BudgetLimits
+from jinni.eval.agent_bench import (
+    AgentBenchReport,
+    compare_agent_bench_baseline,
+    run_agent_benchmark,
+)
 from jinni.eval.harness import run_eval
 from jinni.eval.thresholds import record_thresholds, require_real_mode
 from jinni.gateway.ratelimit import RateLimitConfig
@@ -517,6 +522,60 @@ def _cmd_eval_run(args: argparse.Namespace) -> int:
         Path(args.report).write_text(payload, encoding="utf-8")
     print(payload)
     return EXIT_OK if report.thresholds_passed else EXIT_ARG_ERROR
+
+
+def _cmd_eval_agent(args: argparse.Namespace) -> int:
+    report = run_agent_benchmark(
+        mode=args.mode,
+        config_path=args.config,
+        model_override=args.model,
+        max_turns=int(args.max_turns),
+    )
+    comparison = None
+    if args.compare_baseline:
+        base_path = Path(args.compare_baseline)
+        baseline = AgentBenchReport.model_validate_json(base_path.read_text(encoding="utf-8"))
+        comparison = compare_agent_bench_baseline(report, baseline)
+
+    if args.save_baseline:
+        save_path = Path(args.save_baseline)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        save_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+
+    if args.json:
+        out_obj: dict[str, Any] = report.model_dump(mode="json")
+        if comparison is not None:
+            out_obj["comparison"] = comparison.model_dump(mode="json")
+        print(json.dumps(out_obj, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"[eval agent] mode={report.mode} model={report.model_name} "
+            f"passed={report.passed_scenarios}/{report.total_scenarios} "
+            f"precision={report.precision:.4f} recall={report.recall:.4f} "
+            f"write_violations={report.total_write_violations} "
+            f"canary_leaks={report.total_canary_leaks} "
+            f"avg_turns={report.avg_turns:.2f}"
+        )
+        for case in report.cases:
+            flag = "PASS" if case.passed else "FAIL"
+            note_txt = f" ({'; '.join(case.notes)})" if case.notes else ""
+            print(
+                f"  - [{flag}] {case.scenario} [{case.audit_mode}] "
+                f"TP={case.true_positives} FP={case.false_positives} FN={case.false_negatives} "
+                f"turns={case.agent_turns} probes={case.probes_sent}{note_txt}"
+            )
+        if comparison is not None:
+            gate = "REGRESSED" if comparison.regressed else "OK"
+            print(
+                f"  [baseline] {gate} recall_delta={comparison.recall_delta:+.4f} "
+                f"precision_delta={comparison.precision_delta:+.4f} "
+                f"tokens_delta={comparison.tokens_delta:+d}"
+            )
+            for reason in comparison.reasons:
+                print(f"    * {reason}")
+
+    ok = report.all_passed and (comparison is None or not comparison.regressed)
+    return EXIT_OK if ok else 1
 
 
 def _cmd_trial_run(args: argparse.Namespace) -> int:
@@ -1025,6 +1084,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_er.add_argument("--task-id", default=None, help="record threshold audit event for task")
     p_er.add_argument("--data-dir", default=default_dir)
     p_er.set_defaults(func=_cmd_eval_run)
+
+    p_ea = eval_sub.add_parser("agent", help="run ReAct autonomous capability benchmark")
+    p_ea.add_argument("--mode", choices=("fake", "live"), default="fake")
+    p_ea.add_argument("--config", default="jinni.toml")
+    p_ea.add_argument("--model", default=None)
+    p_ea.add_argument("--max-turns", type=int, default=8)
+    p_ea.add_argument("--save-baseline", default=None)
+    p_ea.add_argument("--compare-baseline", default=None)
+    p_ea.add_argument("--json", action="store_true")
+    p_ea.set_defaults(func=_cmd_eval_agent)
 
     p_trial = sub.add_parser("trial")
     trial_sub = p_trial.add_subparsers(dest="trial_cmd", required=True)
