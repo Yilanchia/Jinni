@@ -25,6 +25,7 @@ from jinni.ledger.cas import Cas
 from jinni.ledger.db import init_db
 from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
+from jinni.llm.router import LLMOutputTruncated
 from jinni.packs.source_audit import SourceRouteHint, source_hints_to_ekg_batch
 from jinni.packs.webapi.har import ScopeConfig
 from jinni.packs.webapi.principals import PrincipalEntry, PrincipalsConfig
@@ -271,9 +272,12 @@ def test_webapi_agent_autonomous_probe_diff_and_propose_hypothesis(tmp_path: Pat
     assert len(intents) == 2 and all(str(r["status"]) == "COMMITTED" for r in intents)
 
     steps = read_all(
-        db, "SELECT kind FROM events WHERE task_id=? AND kind='AGENT_STEP'", (tid,)
+        db,
+        "SELECT payload FROM events WHERE task_id=? AND kind='AGENT_STEP' ORDER BY event_id",
+        (tid,),
     )
     assert len(steps) == 6
+    assert [json.loads(row["payload"])["turn"] for row in steps] == list(range(1, 7))
 
     b_row = read_one(
         db,
@@ -326,6 +330,7 @@ def test_webapi_agent_blocks_canary_leak_and_falls_back(
     )
 
     assert res["audit_mode"] == "offline_fallback"
+    assert res["fallback_reason"] == "CredentialLeakError@turn1"
     assert res["hypotheses_proposed"] >= 1
     ev_rows = read_all(db, "SELECT payload FROM events WHERE task_id=?", (tid,))
     ev_text = "\n".join(str(r["payload"]) for r in ev_rows)
@@ -484,4 +489,80 @@ def test_webapi_agent_closed_loop_verify_hypothesis_to_confirmed_and_write_block
         next(str(r["record_json"]) for r in f_rows if str(r["status"]) == "CONFIRMED")
     )
     assert len(confirmed_rec["evidence_chain"]) == 3
+
+
+def test_webapi_agent_retries_truncated_reasoning_and_exposes_transport_error_class(
+    tmp_path: Path,
+) -> None:
+    db, cas_dir, tid, get_nid, _ = _seed_webapi_task(tmp_path)
+    # Seed anonymous-only principals
+    with Writer(db) as writer:
+        writer.run(
+            lambda c: c.execute(
+                "UPDATE tasks SET config_json=? WHERE task_id=?",
+                (json.dumps({"principals": {"shared_tenancy": "NO", "principals": []}}), tid),
+            )
+        )
+
+    class _TransportFailEgress:
+        def execute(self, req: ExecuteRequest) -> ExecuteReceipt:
+            return ExecuteReceipt(
+                intent_id=req.intent_id,
+                outcome=Outcome.TRANSPORT_ERROR,
+                response_headers_sanitized={"x-jinni-transport-error": "ConnectError"},
+                elapsed_ms=3,
+                attempt=1,
+            )
+
+    class _TruncatingRetryProvider:
+        def __init__(self) -> None:
+            self.reqs: list[Any] = []
+            self.saw_anonymous_only = False
+            self.saw_connect_error = False
+
+        def call(self, req: Any) -> LLMResponse:
+            self.reqs.append(req)
+            if len(self.reqs) == 1:
+                ov = json.loads(str(req.messages[1]["content"]).split("\n", 1)[-1])
+                self.saw_anonymous_only = bool(ov.get("anonymous_only"))
+                raise LLMOutputTruncated("reasoning consumed tokens")
+            if len(self.reqs) == 2:
+                assert req.extra_body.get("reasoning_effort") == "none"
+                body = {
+                    "thought": "发送匿名探针检查连通性",
+                    "action": "probe_readonly",
+                    "args": {"endpoint_node_id": get_nid, "principal": "anon"},
+                }
+            else:
+                last_msg = str(req.messages[-1]["content"])
+                if '"error_class": "ConnectError"' in last_msg:
+                    self.saw_connect_error = True
+                body = {
+                    "thought": "观察到 ConnectError，结束并报告异常类型",
+                    "action": "finish",
+                    "summary": "目标不可达（ConnectError）。",
+                    "next_steps": [],
+                }
+            return LLMResponse(
+                content=json.dumps(body, ensure_ascii=False),
+                prompt_tokens=60,
+                completion_tokens=20,
+                model=req.model,
+            )
+
+    prov = _TruncatingRetryProvider()
+    res = run_autonomous_webapi_agent(
+        db,
+        cas_dir=cas_dir,
+        task_id=tid,
+        egress=_TransportFailEgress(),
+        provider_override=prov,
+        scheme="http",
+    )
+    assert res["audit_mode"] == "autonomous_live"
+    assert res["fallback_reason"] == ""
+    assert prov.saw_anonymous_only is True
+    assert prov.saw_connect_error is True
+    assert len(prov.reqs) == 3
+
 

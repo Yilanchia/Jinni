@@ -1,6 +1,10 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const STATES = ["CONFIRMED", "NEEDS_HUMAN_INPUT", "INDETERMINATE", "RETRACTED", "BUDGET_EXHAUSTED", "UNKNOWN"];
+const SHORT_STATUS = {
+  CONFIRMED: "已确认", NEEDS_HUMAN_INPUT: "待补充", INDETERMINATE: "待核实",
+  RETRACTED: "已撤回", BUDGET_EXHAUSTED: "预算用尽", UNKNOWN: "结果不明",
+};
+const STATES = Object.keys(SHORT_STATUS);
 let selectedStatus = "";
 let searchQuery = "";
 let selectedFindingKey = "";
@@ -33,7 +37,9 @@ function el(tag, text, cls) {
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 let toastTimer;
 function notice(message, error = false) {
-  const node = $("notice");
+  const node = $("report-dialog").open ? $("report-toast") : $("notice");
+  $("notice").classList.remove("visible");
+  $("report-toast").classList.remove("visible");
   clearTimeout(toastTimer);
   node.className = error ? "error" : "";
   node.textContent = message;
@@ -252,7 +258,7 @@ function renderWelcome(tasks, total) {
   recent.append(el("h3", "最近更新"));
   for (const task of latest) {
     const row = el("button", null, "recent-task");
-    row.append(el("span", task.name), badge(task.state), el("small", "查看账本 ↗"));
+    row.append(el("span", task.name), taskBadge(task), el("small", "查看账本 ↗"));
     row.addEventListener("click", () => {
       switchView("overview");
       locateCard(taskProgress.get(task.task_id)?.parentElement);
@@ -288,6 +294,90 @@ function updateCounts(overviewData, inboxData, evalData) {
   }
 }
 
+// Overview events are newest first. A discovery count describes one run, so never sum runs.
+const latestJobs = new Map();
+
+function fallbackText(result) {
+  const data = result?.summary ?? result;
+  if (!data?.fallback_reason && data?.audit_mode !== "offline_fallback") return "";
+  return "模型层异常降级，未完成取证 · " + (data.fallback_reason || "offline_fallback");
+}
+
+function jobWarning(job) {
+  return fallbackText(job?.result ?? job?.summary);
+}
+
+function taskBadge(task) {
+  const warning = jobWarning(latestJobs.get(task.task_id));
+  return warning ? el("span", warning, "fallback-alert") : badge(task.state);
+}
+
+const taskStats = new Map();
+function collectTaskStats(overview, jobs) {
+  latestJobs.clear();
+  for (const job of jobs) {
+    if (!latestJobs.has(job.task_id)) latestJobs.set(job.task_id, job);
+  }
+  for (const event of overview.events) {
+    if (!latestJobs.has(event.task_id) && ["MISSION_TRIAGE_SUMMARY", "AUTONOMOUS_AGENT_SUMMARY",
+      "TRIAL_JOB_SUMMARY", "JOB_COMPLETED"].includes(event.kind)) {
+      latestJobs.set(event.task_id, { result: eventPayload(event.payload) });
+    }
+  }
+  taskStats.clear();
+  for (const id of taskNames.keys()) {
+    taskStats.set(id, { confirmed: 0, review: 0, withdrawn: 0, total: 0, discovered: null });
+  }
+  for (const record of records) {
+    const stats = taskStats.get(record.task_id);
+    stats.total++;
+    if (record.status === "CONFIRMED") stats.confirmed++;
+    if (["NEEDS_HUMAN_INPUT", "INDETERMINATE", "UNKNOWN"].includes(record.status)) stats.review++;
+    if (matchesStatus(record, "RETRACTED")) stats.withdrawn++;
+  }
+  function discovery(id, data) {
+    const stats = taskStats.get(id);
+    const count = (data?.summary ?? data)?.recon_endpoints_discovered;
+    if (stats && stats.discovered === null && Number.isInteger(count) && count >= 0) stats.discovered = count;
+  }
+  for (const event of overview.events) {
+    if (["MISSION_TRIAGE_SUMMARY", "JOB_COMPLETED"].includes(event.kind)) {
+      discovery(event.task_id, eventPayload(event.payload));
+    }
+  }
+  for (const job of jobs) discovery(job.task_id, job.result || job.summary);
+}
+
+function taskReportButton(taskId) {
+  const button = el("button", "导出任务 SRC 报告", "btn task-export");
+  button.type = "button";
+  button.setAttribute("aria-haspopup", "dialog");
+  button.title = "预览、复制或下载「" + taskNames.get(taskId) + "」的报告";
+  button.addEventListener("click", () => openReport(taskId));
+  return button;
+}
+
+function taskReportSummary(taskId) {
+  const stats = taskStats.get(taskId);
+  const block = el("section", null, "task-report");
+  const counts = el("dl");
+  const fields = [
+    ["已确认", stats.confirmed, "confirmed"],
+    ["待人审", stats.review, "review"],
+    ["已撤回", stats.withdrawn, "withdrawn"],
+  ];
+  if (stats.discovered !== null) fields.unshift(["最近发现端点", stats.discovered, "discovered"]);
+  for (const [title, value, kind] of fields) {
+    const cell = el("div", null, kind);
+    cell.append(el("dt", title), el("dd", value));
+    counts.append(cell);
+  }
+  const actions = el("div", null, "task-report-actions");
+  actions.append(el("span", `共 ${stats.total} 条结论`), taskReportButton(taskId));
+  block.append(counts, actions);
+  return block;
+}
+
 function renderOverview(data) {
   $("summary").replaceChildren(
     metric("任务总数", data.tasks.length),
@@ -309,8 +399,12 @@ function renderOverview(data) {
     }
     const card = el("article", null, "panel-card");
     const top = el("div", null, "card-top");
-    top.append(el("h3", task.name, "card-title"), riskTag(task), badge(task.state));
-    card.append(top, el("span", shortId(task.task_id), "mono-id"));
+    top.append(el("h3", task.name, "card-title"), riskTag(task), taskBadge(task));
+    const latest = latestJobs.get(task.task_id);
+    const reason = jobWarning(latest) ? "取证中断" : latest?.error || latest?.message || task.state_reason || label(task.state);
+    const created = new Date(task.created_at).toLocaleString("zh-CN");
+    card.append(top, el("small", `创建于 ${created} · 状态说明：${reason}`));
+    card.append(el("span", shortId(task.task_id), "mono-id"), taskReportSummary(task.task_id));
 
     const progress = el("div");
     taskProgress.set(task.task_id, progress);
@@ -425,7 +519,14 @@ function matchesStatus(record, status) {
   return !status || record.status === status || (status === "RETRACTED" && record.status === "FALSIFIED");
 }
 
+function isDemo(record) {
+  const name = taskNames.get(record.task_id) || "";
+  const demoHost = /(?:^|[\s/])(?:demo\.invalid|localhost|127\.0\.0\.1|\[::1\])(?=[:/?#\s]|$)/i;
+  return /离线演示|本机演示|本地演示/.test(name) || demoHost.test(name) || demoHost.test(record.target || "");
+}
+
 function matchesTask(record) {
+  if ($("hide-demo").checked && isDemo(record)) return false;
   return !$("finding-task").value || record.task_id === $("finding-task").value;
 }
 
@@ -445,20 +546,24 @@ function syncTaskFilter() {
 
 function visibleFindings() {
   const q = searchQuery.trim().toLowerCase();
-  return records.filter((r) => {
-    if (!matchesTask(r) || !matchesStatus(r, selectedStatus)) return false;
-    if (!q) return true;
-    const haystack = [
-      r.title,
-      r.target,
-      r.vuln_class,
-      r.reasoning_summary, label(r.status), label(r.vuln_class), ...(r.reason_codes || []).map(reason),
-      ...(r.reason_codes || []),
-    ]
-      .join(" ")
-      .toLowerCase();
-    return haystack.includes(q);
-  });
+  const groups = new Map();
+  for (const r of records) {
+    if (matchesFinding(r, q)) {
+      if (!groups.has(r.task_id)) groups.set(r.task_id, []);
+      groups.get(r.task_id).push(r);
+    }
+  }
+  return Array.from(groups.values()).flat();
+}
+
+function matchesFinding(r, q) {
+  if (!matchesTask(r) || !matchesStatus(r, selectedStatus)) return false;
+  if (!q) return true;
+  return [
+    r.title, r.target, r.finding_id, r.vuln_class, r.reasoning_summary,
+    label(r.status), label(r.vuln_class), ...(r.reason_codes || []).map(reason),
+    ...(r.reason_codes || []),
+  ].join(" ").toLowerCase().includes(q);
 }
 
 function renderFindingDetail(record) {
@@ -469,6 +574,7 @@ function renderFindingDetail(record) {
   }
 
   const head = el("div", null, "card-top");
+  if (isDemo(record)) head.append(el("strong", "[演示]"));
   head.append(badge(record.status), el("span", `${label(record.vuln_class)} · ${shortId(record.finding_id)}`, "mono-meta"));
 
   const title = el("h2", readable(record.title), "detail-title");
@@ -519,43 +625,223 @@ function renderFindingDetail(record) {
   );
   container.append(costBlock);
 
-  const exportBlock = el("div", null, "detail-block export-bar");
+  const exportBlock = el("div", null, "export-bar");
+  const preview = el("button", "预览单条 SRC 报告", "btn task-export");
+  preview.type = "button";
+  preview.setAttribute("aria-haspopup", "dialog");
+  preview.addEventListener("click", () => openReport(record.task_id, record.finding_id));
+  exportBlock.append(preview);
   for (const fmt of [
-    { id: "md", label: "下载脱敏 SRC 报告 (.md)" },
-    { id: "json", label: "下载 JSON 报告 (.json)" },
+    { id: "md", label: "下载 .md" },
+    { id: "json", label: "下载 .json" },
   ]) {
     const btn = el("button", fmt.label, "btn btn-sm");
     btn.type = "button";
     btn.addEventListener("click", () => downloadFindingExport(btn, record.task_id, record.finding_id, fmt.id));
     exportBlock.append(btn);
   }
-  container.append(exportBlock, technical(record));
+  title.after(exportBlock);
+  container.append(technical(record));
+}
+
+const reportDialog = $("report-dialog");
+const reportActions = [$("report-copy"), $("report-md"), $("report-json")];
+let currentReport = null;
+
+async function fetchReport({ taskId, findingId, confirmed }, format) {
+  const task = `/api/tasks/${encodeURIComponent(taskId)}`;
+  const path = findingId
+    ? `${task}/findings/${encodeURIComponent(findingId)}/export?format=${format}`
+    : `${task}/export?format=${format}&only_confirmed=${confirmed}`;
+  let result;
+  try {
+    result = await api(path);
+  } catch (error) {
+    if (error.status === 500) {
+      throw new Error("报告未导出，可能触发了凭据保护。请检查原始记录中的令牌、密码或 Cookie，完成脱敏后重试。");
+    }
+    throw error;
+  }
+  if (result.count === 0) {
+    throw new Error(confirmed ? "此任务尚无已确认结论。取消勾选可查看全部结论。" : "此任务暂无结论，暂时没有可导出的内容。");
+  }
+  if (typeof result.content !== "string" || !result.content.trim()) {
+    throw new Error("未收到完整报告，请刷新任务后重试。");
+  }
+  return result;
+}
+
+function saveReport(result, format) {
+  const mime = format === "md" ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8";
+  const url = URL.createObjectURL(new Blob([result.content], { type: mime }));
+  const link = el("a");
+  link.href = url;
+  link.download = result.filename || `jinni-report.${format}`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  notice(`已开始下载 ${link.download}`);
 }
 
 async function downloadFindingExport(button, taskId, findingId, format) {
   button.disabled = true;
-  notice(`正在生成脱敏 ${format.toUpperCase()} 报告…`);
   try {
-    const res = await api(
-      `/api/tasks/${encodeURIComponent(taskId)}/findings/${encodeURIComponent(findingId)}/export?format=${encodeURIComponent(format)}`
-    );
-    const mime = format === "md" ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8";
-    const blob = new Blob([res.content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = res.filename || `jinni-${findingId}.${format}`;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    notice(`已生成脱敏报告 ${link.download}`);
-  } catch (e) {
-    notice(e.message, true);
+    saveReport(await fetchReport({ taskId, findingId }, format), format);
+  } catch (error) {
+    notice(error.message, true);
   } finally {
     button.disabled = false;
   }
 }
+
+function reportMode(raw) {
+  $("report-read").setAttribute("aria-pressed", String(!raw));
+  $("report-raw").setAttribute("aria-pressed", String(raw));
+  $("report-preview").hidden = raw;
+  $("report-source").hidden = !raw;
+  $("report-index").hidden = raw || !$("report-index").childElementCount;
+  $("report-scroll").scrollTop = 0;
+}
+
+function renderReport(result, single) {
+  const body = $("report-preview");
+  const index = $("report-index");
+  markdownBody(body, result.content, true);
+  const headings = body.querySelectorAll(single ? "h3" : "h2");
+  if (headings.length > 1) {
+    index.append(el("h3", single ? "章节目录" : "结论目录"));
+    for (const [i, heading] of headings.entries()) {
+      const text = !single && i === 0 ? "任务总览" : heading.textContent;
+      const jump = el("button");
+      if (heading.dataset.status) {
+        jump.append(el("small", `${i} · ${SHORT_STATUS[heading.dataset.status]}`, "index-status"));
+      }
+      jump.append(el("span", heading.dataset.title || text));
+      heading.dataset.section = i;
+      jump.type = "button";
+      jump.title = heading.dataset.title || text;
+      jump.addEventListener("click", () => {
+        const scroll = $("report-scroll");
+        const offset = heading.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        scroll.scrollBy({ top: offset - 24, behavior: reducedMotion.matches ? "instant" : "smooth" });
+      });
+      index.append(jump);
+    }
+    index.scrollTop = 0;
+    index.querySelector("button").setAttribute("aria-current", "true");
+  }
+  $("report-source").textContent = result.content;
+  reportMode($("report-raw").getAttribute("aria-pressed") === "true");
+}
+
+$("report-scroll").addEventListener("scroll", () => {
+  const index = $("report-index");
+  if (index.hidden) return;
+  const scroll = $("report-scroll");
+  const headings = $("report-preview").querySelectorAll("[data-section]");
+  const limit = scroll.getBoundingClientRect().top + 44;
+  let position = 0;
+  if (scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 1) {
+    position = headings.length - 1;
+  } else {
+    while (position + 1 < headings.length && headings[position + 1].getBoundingClientRect().top <= limit) position++;
+  }
+  const next = index.querySelectorAll("button")[position];
+  if (!next || next.hasAttribute("aria-current")) return;
+  index.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  next.setAttribute("aria-current", "true");
+  next.scrollIntoView({ block: "nearest" });
+}, { passive: true });
+
+function clearReport() {
+  currentReport = null;
+  for (const id of ["report-preview", "report-source", "report-index", "report-count", "report-status"]) {
+    $(id).replaceChildren();
+  }
+  $("report-index").hidden = true;
+  $("report-toast").classList.remove("visible");
+  for (const button of reportActions) button.disabled = true;
+}
+
+function reportFailure(error) {
+  clearReport();
+  $("report-status").append(el("p", error.message));
+  const retry = el("button", "重新加载", "btn");
+  retry.type = "button";
+  retry.addEventListener("click", loadReport);
+  $("report-status").append(retry);
+}
+
+async function loadReport() {
+  clearReport();
+  const scope = {
+    taskId: reportDialog.dataset.task,
+    findingId: reportDialog.dataset.finding,
+    confirmed: $("only-confirmed").checked,
+  };
+  currentReport = scope;
+  $("report-status").textContent = "正在生成脱敏报告…";
+  try {
+    const result = await fetchReport(scope, "md");
+    if (currentReport !== scope) return;
+    scope.markdown = result;
+    $("report-status").replaceChildren();
+    $("report-count").textContent = scope.findingId ? "单条结论" :
+      `${scope.confirmed ? "仅已确认" : "全部状态"} · ${result.count} 条结论`;
+    renderReport(result, Boolean(scope.findingId));
+    for (const button of reportActions) button.disabled = false;
+  } catch (error) {
+    if (currentReport === scope) reportFailure(error);
+  }
+}
+
+function openReport(taskId, findingId = "") {
+  reportDialog.dataset.task = taskId;
+  reportDialog.dataset.finding = findingId;
+  $("report-heading").textContent = findingId ? "单条 SRC 报告" : "导出任务 SRC 报告";
+  $("report-name").textContent = taskNames.get(taskId) || shortId(taskId);
+  $("report-scope").hidden = Boolean(findingId);
+  $("only-confirmed").checked = false;
+  reportMode(false);
+  reportDialog.showModal();
+  loadReport();
+}
+
+$("report-close").addEventListener("click", () => reportDialog.close());
+reportDialog.addEventListener("close", clearReport);
+$("only-confirmed").addEventListener("change", loadReport);
+$("report-read").addEventListener("click", () => reportMode(false));
+$("report-raw").addEventListener("click", () => reportMode(true));
+$("report-md").addEventListener("click", () => saveReport(currentReport.markdown, "md"));
+$("report-json").addEventListener("click", async () => {
+  const scope = currentReport;
+  $("report-json").disabled = true;
+  try {
+    const result = await fetchReport(scope, "json");
+    if (scope === currentReport) saveReport(result, "json");
+  } catch (error) {
+    if (scope === currentReport) reportFailure(error);
+  } finally {
+    if (scope === currentReport) $("report-json").disabled = false;
+  }
+});
+$("report-copy").addEventListener("click", async () => {
+  const scope = currentReport;
+  try {
+    await navigator.clipboard.writeText(scope.markdown.content);
+    if (scope === currentReport) notice("已复制 Markdown 全文");
+  } catch {
+    if (scope !== currentReport) return;
+    reportMode(true);
+    const range = document.createRange();
+    range.selectNodeContents($("report-source"));
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    notice("浏览器未允许自动复制。已选中全文，请按 Ctrl+C 或 ⌘C 复制。", true);
+  }
+});
 
 function renderFindings(animate = true) {
   const visible = visibleFindings();
@@ -567,20 +853,31 @@ function renderFindings(animate = true) {
 
   const listEl = $("finding-cards");
   listEl.replaceChildren();
-  for (const r of visible) {
+  let previousTask;
+  for (const [index, r] of visible.entries()) {
+    if (previousTask !== r.task_id) {
+      previousTask = r.task_id;
+      const header = el("div", null, "finding-group");
+      const name = el("div");
+      const stats = taskStats.get(r.task_id);
+      name.append(el("strong", taskNames.get(r.task_id)),
+        el("small", `全任务 ${stats.total} 条 · 已确认 ${stats.confirmed} 条`));
+      header.append(name, taskReportButton(r.task_id));
+      listEl.append(header);
+    }
     const key = findingKey(r);
     const isSelected = key === selectedFindingKey;
     const item = el("button", null, isSelected ? "finding-item selected" : "finding-item");
     item.type = "button";
-    if (animate) stagger(item, listEl.childElementCount);
-    item.setAttribute("role", "option");
-    item.setAttribute("aria-selected", String(isSelected));
+    if (animate) stagger(item, index);
+    item.setAttribute("aria-pressed", String(isSelected));
 
     const top = el("div", null, "finding-item-top");
     top.append(badge(r.status), riskTag(r), el("span", label(r.vuln_class), "mono-meta"));
+    if (isDemo(r)) top.prepend(el("strong", "[演示]"));
     item.append(top, el("div", readable(r.title), "finding-item-title"), el("div", r.target, "finding-item-target"));
 
-    item.append(el("span", [taskNames.get(r.task_id), shortId(r.finding_id)].filter(Boolean).join(" · "), "mono-meta"));
+    item.append(el("span", shortId(r.finding_id), "mono-meta"));
     findingProgress(item, r);
     item.addEventListener("click", () => {
       selectedFindingKey = key;
@@ -610,7 +907,8 @@ function renderFindings(animate = true) {
       });
       filters.append(button);
     }
-    button.firstChild.textContent = `${status ? label(status).split("（")[0] : "全部"} ${count}`;
+    button.firstChild.textContent = `${SHORT_STATUS[status] || "全部"} ${count}`;
+    button.title = status ? label(status) : "全部结论";
     button.classList.toggle("active", status === selectedStatus);
     button.setAttribute("aria-pressed", String(status === selectedStatus));
   }
@@ -764,6 +1062,7 @@ function renderReviewItems(container, data) {
     const top = el("div", null, "card-top");
     card.dataset.review = findingKey(record);
     card.tabIndex = -1;
+    if (isDemo(record)) top.append(el("strong", "[演示]"));
     top.append(badge(record.status), el("span", `${label(record.vuln_class)} · ${shortId(record.finding_id)}`, "mono-meta"));
     card.append(top, el("h3", readable(record.title), "detail-title"), el("p", record.target, "mono-id"));
     top.append(riskTag(record));
@@ -922,6 +1221,7 @@ async function refresh() {
   taskNames = new Map(overview.tasks.map((t) => [t.task_id, t.name]));
   for (const [id, name] of Object.entries(findings.task_names || {})) taskNames.set(id, name);
   for (const r of records) if (!taskNames.has(r.task_id)) taskNames.set(r.task_id, shortId(r.task_id));
+  collectTaskStats(overview, jobsData.jobs || []);
   syncTaskFilter();
   renderOverview(overview);
   renderJobsPanel(jobsData.jobs || []);
@@ -951,7 +1251,7 @@ function eventSummary(kind, payload) {
   if (kind === "COVERAGE_NOTE") return [data.asset_key, label(data.result, "已记录检查范围")].filter(Boolean).join(" · ");
   if (kind === "HUMAN_RESOLUTION") return label(data.decision, "已记录核查意见");
   if (kind === "CHAT_TURN") return "已保存一轮对话";
-  return formatJobResultSummary(data) || label(data.status, "已保存记录");
+  return fallbackText(data) || formatJobResultSummary(data) || label(data.status, "已保存记录");
 }
 
 function formatJobResultSummary(result) {
@@ -967,6 +1267,7 @@ function formatJobResultSummary(result) {
   const parts = Object.entries(fields)
     .filter(([key]) => Number.isFinite(summary[key]))
     .map(([key, name]) => `${name} ${summary[key]}`);
+  if (fallbackText(summary)) return parts.join(" · ");
   if (summary.next_state) parts.push("任务" + label(summary.next_state));
   if (summary.trial_status) parts.push("试跑" + label(summary.trial_status, "结果已记录"));
   return parts.join(" · ");
@@ -982,6 +1283,7 @@ const STAGES = {
 };
 
 function stageText(job) {
+  if (jobWarning(job)) return "取证中断";
   const key = isActive(job) ? job.stage : job.status.toLowerCase();
   return Object.hasOwn(STAGES, key) ? STAGES[key] : label(job.status);
 }
@@ -1038,7 +1340,7 @@ function renderJobsPanel(jobs) {
     const top = el("div", null, "card-top");
     top.append(
       el("strong", `${label(job.kind, "后台作业")} · ${taskNames.get(job.task_id) || shortId(job.task_id)}`),
-      badge(job.status)
+      jobWarning(job) ? el("span", jobWarning(job), "fallback-alert") : badge(job.status)
     );
     const bar = el("progress");
     bar.className = "job-progress";
@@ -1423,8 +1725,8 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
   const stages = new Map();
   let steps = [];
   function paint(cur, warning = "") {
-    statusBadge.textContent = label(cur.status);
-    statusBadge.className = "badge " + cur.status;
+    statusBadge.textContent = jobWarning(cur) || label(cur.status);
+    statusBadge.className = jobWarning(cur) ? "fallback-alert" : "badge " + cur.status;
     card.classList.toggle("working", isActive(cur));
     const percent = el("span", null, "job-percent");
     smoothProgress(bar, bar.value, cur.progress ?? 0, percent);
@@ -1559,21 +1861,21 @@ async function runAutonomousFromChat(btn, params) {
   }
 }
 
-function inlineText(parent, source) {
+function inlineText(parent, source, format = readable) {
   for (const part of source.split(/(`[^`]+`|\*\*[^*]+\*\*)/g)) {
     if (part.length > 2 && part.startsWith("`") && part.endsWith("`")) {
       parent.append(el("code", part.slice(1, -1)));
     } else if (part.length > 4 && part.startsWith("**") && part.endsWith("**")) {
-      parent.append(el("strong", readable(part.slice(2, -2))));
+      parent.append(el("strong", format(part.slice(2, -2))));
     } else {
-      parent.append(readable(part));
+      parent.append(format(part));
     }
   }
 }
 
-function replyDocument(text) {
-  const article = el("div", null, "reply-document");
-  const body = el("div", null, "reply-body");
+// Only parse the text constructs emitted by the local report renderer.
+function markdownBody(body, text, report = false) {
+  const format = report ? (value) => value : readable;
   let list = null;
   let block = null;
   let items = 0;
@@ -1590,6 +1892,10 @@ function replyDocument(text) {
       items++;
       continue;
     }
+    if (report && (line === "---" || /^<!-- Finding #\d+ -->$/.test(line))) {
+      list = null;
+      continue;
+    }
     const bullet = line.match(/^\s*([-*+]|\d+[.)、])\s+(.+)/);
     if (bullet) {
       const tag = /^\d/.test(bullet[1]) ? "ol" : "ul";
@@ -1598,7 +1904,16 @@ function replyDocument(text) {
         body.append(list);
       }
       const item = el("li");
-      inlineText(item, bullet[2]);
+      const field = report && bullet[2].match(/^\*\*([^*]+)\*\*[:：]\s*(.*)$/);
+      if (field) {
+        item.className = "report-field";
+        const value = el("span");
+        inlineText(value, field[2], format);
+        const title = field[1].replace(/（(?:CONFIRMED|REVIEW\/INDETERMINATE)）$/, "");
+        item.append(el("strong", title), value);
+      } else {
+        inlineText(item, bullet[2], format);
+      }
       list.append(item);
       items++;
       continue;
@@ -1606,10 +1921,25 @@ function replyDocument(text) {
     list = null;
     if (!line.trim()) continue;
     const heading = line.match(/^#{1,6}\s+(.+)/);
-    const row = el(heading ? "h3" : "p");
-    inlineText(row, heading ? heading[1] : line);
+    const row = el(heading ? (report && line.startsWith("# ") ? "h2" : "h3") : "p");
+    const status = report && heading && heading[1].match(/^\[([A-Z_]+)\]\s*(.*)$/);
+    if (status && SHORT_STATUS[status[1]]) {
+      row.dataset.status = status[1];
+      row.dataset.title = status[2];
+      row.append(el("span", SHORT_STATUS[status[1]], "report-state badge " + status[1]));
+      inlineText(row, status[2], format);
+    } else {
+      inlineText(row, heading ? heading[1] : line, format);
+    }
     body.append(row);
   }
+  return lines.length > 12 || items >= 7;
+}
+
+function replyDocument(text) {
+  const article = el("div", null, "reply-document");
+  const body = el("div", null, "reply-body");
+  const long = markdownBody(body, text);
   const toggle = el("button", "展开全文", "expand-reply");
   toggle.type = "button";
   toggle.setAttribute("aria-expanded", "false");
@@ -1619,7 +1949,7 @@ function replyDocument(text) {
     toggle.setAttribute("aria-expanded", String(open));
     if (!open) article.scrollIntoView({ block: "nearest" });
   });
-  article.classList.toggle("long", lines.length > 12 || items >= 7);
+  article.classList.toggle("long", long);
   article.append(body, toggle);
   return article;
 }
@@ -1937,14 +2267,14 @@ function togglePalette() {
 if (/Mac|iPhone|iPad/.test(navigator.platform)) $("command-key").textContent = "⌘ K";
 $("open-command").addEventListener("click", togglePalette);
 query.addEventListener("input", renderCommands);
-for (const modal of [drawer, palette]) {
+for (const modal of [drawer, palette, reportDialog]) {
   modal.addEventListener("click", (event) => {
     if (event.target !== modal) return;
     const box = modal.getBoundingClientRect();
     if (event.clientX >= box.left && event.clientX <= box.right &&
         event.clientY >= box.top && event.clientY <= box.bottom) return;
     if (modal === drawer) closeDrawer();
-    else palette.close();
+    else modal.close();
   });
 }
 
@@ -1964,7 +2294,7 @@ function stepFindingSelection(delta) {
 $("close-drawer").addEventListener("click", closeDrawer);
 
 document.addEventListener("keydown", (e) => {
-  if (e.isComposing || drawer.open) return;
+  if (e.isComposing || drawer.open || $("report-dialog").open) return;
   if (e.key === "Escape" && !palette.open && $("session-toggle").getAttribute("aria-expanded") === "true") {
     $("session-toggle").setAttribute("aria-expanded", "false");
     $("session-toggle").focus();
@@ -2000,6 +2330,7 @@ document.querySelectorAll("[data-view]").forEach((button) => {
   button.addEventListener("click", () => switchView(button.dataset.view));
 });
 
+$("hide-demo").addEventListener("change", () => renderFindings(false));
 $("finding-search").addEventListener("input", (e) => {
   searchQuery = e.target.value || "";
   renderFindings();

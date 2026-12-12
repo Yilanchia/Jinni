@@ -246,6 +246,29 @@ def create_app(
             result.append({**record.model_dump(mode="json"), "task_id": row["task_id"]})
         return result
 
+    def endpoint_count_for(task_id: str) -> int:
+        row = read_one(
+            db,
+            "SELECT COUNT(*) FROM ekg_nodes WHERE task_id=? AND type='Endpoint'",
+            (task_id,),
+        )
+        return int(row[0]) if row else 0
+
+    def configured_vault_principals() -> list[str]:
+        if vault_paths is None:
+            return []
+        v_file, k_file = Path(vault_paths[0]), Path(vault_paths[1])
+        if not (v_file.is_file() and k_file.is_file()):
+            return []
+        try:
+            return [
+                p.strip().lower()
+                for p in SessionVault(v_file, k_file).list_principals()
+                if p.strip()
+            ]
+        except (JinniError, OSError):
+            return []
+
     @app.get("/api/overview")
     def overview() -> Response:
         return checked(
@@ -1478,9 +1501,24 @@ def create_app(
             )
             if source_dir and not Path(source_dir).is_dir():
                 raise ValueError("source_dir does not exist or is not a directory")
-            raw_prins = body.get("principals") or ["user_a", "user_b"]
-            if not isinstance(raw_prins, list) or not raw_prins:
-                raise ValueError("principals must be a non-empty list")
+            vault_prins = configured_vault_principals()
+            if "principals" in body and body["principals"] is not None:
+                if not isinstance(body["principals"], list):
+                    raise ValueError("principals must be a list")
+                raw_prins = list(body["principals"])
+                if (
+                    mission_type in ("webapi_src", "greybox_autonomous")
+                    and egress_override is None
+                    and vault_paths is not None
+                    and not vault_prins
+                ):
+                    raw_prins = []
+            elif vault_prins:
+                raw_prins = vault_prins
+            elif egress_override is not None or mission_type == "source_audit":
+                raw_prins = ["user_a", "user_b"]
+            else:
+                raw_prins = []
             principals_list: list[PrincipalEntry] = []
             for p_raw in raw_prins[:10]:
                 pname = str(p_raw).strip().lower()
@@ -1700,7 +1738,10 @@ def create_app(
                 summary = {
                     "task_id": tid,
                     "mission_type": mission_type,
-                    "endpoints_indexed": len(l0.routes),
+                    "endpoints_indexed": endpoint_count_for(tid),
+                    "fallback_reason": webapi_res.get("fallback_reason") or audit_summary.get(
+                        "fallback_reason", ""
+                    ),
                     "recon_endpoints_discovered": recon_res["endpoints_discovered"],
                     "recon_requests_sent": recon_res["requests_sent"],
                     "routes_extracted": routes_extracted,
@@ -1783,12 +1824,7 @@ def create_app(
             except (OSError, ValueError, KeyError, TypeError, JinniError):
                 has_auth_file = False
 
-        ep_row = read_one(
-            db,
-            "SELECT COUNT(*) FROM ekg_nodes WHERE task_id=? AND type='Endpoint'",
-            (task_id,),
-        )
-        endpoint_count = int(ep_row[0]) if ep_row is not None else 0
+        endpoint_count = endpoint_count_for(task_id)
         has_assets = endpoint_count > 0
 
         principals: list[str] = []
@@ -2200,6 +2236,7 @@ def create_app(
             )
 
             handle.check_cancelled()
+            res["endpoints_indexed"] = endpoint_count_for(task_id)
             scan(res)
             ts_end = SystemClock().now_ms()
             encoded = json.dumps(res, ensure_ascii=False, sort_keys=True)

@@ -56,7 +56,8 @@ _CHAT_SYSTEM_PROMPT = (
     'params={"mission_type": "source_audit"|"webapi_src"|"greybox_autonomous", '
     '"task_name": "<name>", "target_host": "<host_or_url>", "scheme": "https"|"http", '
     '"source_dir": "<optional path>", "focus_hint": "<用户重点关注模块或场景，可选>", '
-    '"principals": ["user_a", "user_b"], "shared_tenancy": "NO"|"UNKNOWN"|"YES", '
+    '"principals": [] (无登录/匿名靶标传空列表，多账号越权测传 ["user_a", "user_b"]), '
+    '"shared_tenancy": "NO"|"UNKNOWN"|"YES", '
     '"program_name": "<name>", "authorized_by": "local-operator", "max_rps": 3.0}\n'
     '   - "run_trial": params={"task_id": "<task_id>", "scheme": "https"|"http"}\n'
     '   - "run_autonomous": params={"task_id": "<task_id>", "scheme": "https"|"http"}\n'
@@ -340,7 +341,7 @@ def sanitize_actions(
             )
             focus_hint = str(raw_params.get("focus_hint") or "").strip()[:400]
             raw_prin = raw_params.get("principals")
-            if isinstance(raw_prin, list) and raw_prin:
+            if isinstance(raw_prin, list):
                 prins = [
                     str(p).strip().lower()[:40]
                     for p in raw_prin[:10]
@@ -350,8 +351,6 @@ def sanitize_actions(
                     and re.fullmatch(r"[a-z0-9_-]{1,40}", p.strip().lower())
                 ]
             else:
-                prins = ["user_a", "user_b"]
-            if not prins:
                 prins = ["user_a", "user_b"]
             shared = str(raw_params.get("shared_tenancy") or "NO").strip().upper()
             if shared not in ("NO", "UNKNOWN", "YES"):

@@ -62,7 +62,11 @@ from jinni.ledger.errors import BudgetNotFound, IllegalTransition
 from jinni.ledger.intents import IntentStore
 from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
-from jinni.llm.router import OpenAICompatibleProvider, ProviderRequest
+from jinni.llm.router import (
+    LLMOutputTruncated,
+    OpenAICompatibleProvider,
+    ProviderRequest,
+)
 from jinni.packs.webapi.fingerprint import BaselineSample, build_host_baseline
 from jinni.packs.webapi.har import ScopeConfig
 from jinni.packs.webapi.id_harvest import (
@@ -241,6 +245,14 @@ def _coerce_vuln_class(raw: Any) -> VulnClass:
         if member.value == text:
             return member
     return VulnClass.BOLA
+
+
+def _default_extra_body(model_name: str, base_url: str = "") -> dict[str, Any]:
+    """为 DeepSeek 等推理模型关闭内部冗余思考耗尽预算，保留完整 JSON 输出空间。"""
+    combo = f"{model_name} {base_url}".lower()
+    if "deepseek" in combo:
+        return {"reasoning_effort": "none"}
+    return {}
 
 
 def _build_probe_url(
@@ -613,6 +625,9 @@ class WebApiToolbox:
                         if len(bucket) > 40:
                             del bucket[: len(bucket) - 40]
 
+        transport_err = str(
+            exec_rcp.response_headers_sanitized.get("x-jinni-transport-error") or ""
+        ).strip()[:80]
         obs: dict[str, Any] = {
             **extra,
             "principal": principal,
@@ -628,6 +643,8 @@ class WebApiToolbox:
             "harvested_ids": newly_harvested[:6],
             "body_preview": body_text[:3200],
         }
+        if transport_err or exec_rcp.outcome is Outcome.TRANSPORT_ERROR:
+            obs["error_class"] = transport_err or "TransportError"
         self._scan(obs)
         with contextlib.suppress(ValueError):
             record_coverage_note(
@@ -2002,12 +2019,14 @@ def run_autonomous_webapi_agent(
     clean_focus = str(focus_hint or "").strip()[:400]
     if clean_focus:
         assert_no_credentials(clean_focus, canaries=all_canaries)
+    principals_info = toolbox.list_principals()
     overview = {
         "task_id": task_id,
         "task_name": str(task_row["name"]),
         "egress_available": egress is not None,
+        "anonymous_only": len(principals_info["principals"]) == 0,
         "focus_hint": clean_focus,
-        "principals": toolbox.list_principals(),
+        "principals": principals_info,
         "endpoints_preview": toolbox.list_endpoints(limit=15),
         "existing_findings": toolbox.list_findings(limit=10),
         "coverage_summary": toolbox.get_coverage(limit=15),
@@ -2035,7 +2054,8 @@ def run_autonomous_webapi_agent(
     tool_calls = 0
     parse_failures = 0
     completed = False
-    used_fallback = False
+    fallback_reason = ""
+    action_turn = 0
     agent_summary = ""
     next_steps: list[str] = []
 
@@ -2049,6 +2069,21 @@ def run_autonomous_webapi_agent(
         for msg in windowed:
             assert_no_credentials(str(msg.get("content") or ""), canaries=all_canaries)
 
+        worker_base_url = runtime_config.llm.worker.base_url if runtime_config is not None else ""
+        default_extra = _default_extra_body(model_name, worker_base_url)
+
+        def _invoke_provider(cur_req: ProviderRequest) -> Any:
+            if provider_override is not None:
+                return provider_override.call(cur_req)
+            assert runtime_config is not None
+            wcfg = runtime_config.llm.worker
+            with OpenAICompatibleProvider(
+                base_url=wcfg.base_url,
+                api_key=wcfg.api_key,
+                timeout_s=45.0,
+            ) as prov:
+                return prov.call(cur_req)
+
         req = ProviderRequest(
             model=model_name,
             tier="WORKER",
@@ -2056,23 +2091,52 @@ def run_autonomous_webapi_agent(
             tools=(),
             temperature=0.2,
             max_tokens=2400,
+            extra_body=default_extra,
         )
 
         called_this_turn = False
         p_tok = 0
         c_tok = 0
         try:
-            if provider_override is not None:
-                resp = provider_override.call(req)
-            else:
-                assert runtime_config is not None
-                wcfg = runtime_config.llm.worker
-                with OpenAICompatibleProvider(
-                    base_url=wcfg.base_url,
-                    api_key=wcfg.api_key,
-                    timeout_s=45.0,
-                ) as prov:
-                    resp = prov.call(req)
+            try:
+                resp = _invoke_provider(req)
+            except LLMOutputTruncated:
+                if req.extra_body.get("reasoning_effort") == "none":
+                    raise
+                retry_req = ProviderRequest(
+                    model=model_name,
+                    tier="WORKER",
+                    messages=windowed,
+                    tools=(),
+                    temperature=0.2,
+                    max_tokens=2400,
+                    extra_body={**req.extra_body, "reasoning_effort": "none"},
+                )
+                resp = _invoke_provider(retry_req)
+            except LLMRouterError as exc:
+                if isinstance(exc, LLMOutputTruncated) or not req.extra_body:
+                    raise
+                fallback_req = ProviderRequest(
+                    model=model_name,
+                    tier="WORKER",
+                    messages=windowed,
+                    tools=(),
+                    temperature=0.2,
+                    max_tokens=2400,
+                )
+                try:
+                    resp = _invoke_provider(fallback_req)
+                except LLMOutputTruncated:
+                    retry_req = ProviderRequest(
+                        model=model_name,
+                        tier="WORKER",
+                        messages=windowed,
+                        tools=(),
+                        temperature=0.2,
+                        max_tokens=2400,
+                        extra_body={"reasoning_effort": "none"},
+                    )
+                    resp = _invoke_provider(retry_req)
             called_this_turn = True
             llm_calls += 1
             agent_turns += 1
@@ -2088,28 +2152,28 @@ def run_autonomous_webapi_agent(
             parsed = json.loads(strip_json_fence(raw_text))
             if not isinstance(parsed, dict):
                 raise ValueError("response is not a JSON object")
-        except CredentialLeakError:
+        except CredentialLeakError as exc:
             if called_this_turn:
                 _charge_webapi_agent_budget(
                     db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="FAILED"
                 )
-            used_fallback = True
+            fallback_reason = f"{type(exc).__name__}@turn{turn}"
             break
-        except (LLMRouterError, LLMTransientError, OSError):
+        except (LLMRouterError, LLMTransientError, OSError) as exc:
             if called_this_turn:
                 _charge_webapi_agent_budget(
                     db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="FAILED"
                 )
-            used_fallback = True
+            fallback_reason = f"{type(exc).__name__}@turn{turn}"
             break
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
             if called_this_turn:
                 _charge_webapi_agent_budget(
                     db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="FAILED"
                 )
             parse_failures += 1
-            if parse_failures >= 2:
-                used_fallback = True
+            if parse_failures >= 2 or turn == turn_budget:
+                fallback_reason = f"{type(exc).__name__}@turn{turn}"
                 break
             messages.append({"role": "assistant", "content": "{}"})
             messages.append(
@@ -2138,8 +2202,8 @@ def run_autonomous_webapi_agent(
                 db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="FAILED"
             )
             parse_failures += 1
-            if parse_failures >= 2:
-                used_fallback = True
+            if parse_failures >= 2 or turn == turn_budget:
+                fallback_reason = f"InvalidAction@turn{turn}"
                 break
             messages.append({"role": "assistant", "content": raw_text[:600]})
             messages.append(
@@ -2155,6 +2219,7 @@ def run_autonomous_webapi_agent(
             )
             continue
 
+        action_turn += 1
         parse_failures = 0
         _charge_webapi_agent_budget(
             db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="OK"
@@ -2173,7 +2238,7 @@ def run_autonomous_webapi_agent(
                 if isinstance(raw_next, list):
                     next_steps = [str(s).strip()[:160] for s in raw_next[:6] if str(s).strip()]
                 step_rec = {
-                    "turn": turn,
+                    "turn": action_turn,
                     "thought": thought[:240],
                     "action": "finish",
                     "args": {"hypotheses_proposed": len(toolbox.hypothesis_ids)},
@@ -2198,7 +2263,7 @@ def run_autonomous_webapi_agent(
 
             tool_calls += 1
             step_rec = {
-                "turn": turn,
+                "turn": action_turn,
                 "batch_index": idx,
                 "thought": thought[:240],
                 "action": act_name,
@@ -2213,7 +2278,7 @@ def run_autonomous_webapi_agent(
             batch_results.append({"action": act_name, "result": obs})
 
         if leak_aborted:
-            used_fallback = True
+            fallback_reason = f"CredentialLeakError@turn{turn}"
             break
         if completed:
             break
@@ -2239,16 +2304,17 @@ def run_autonomous_webapi_agent(
             )
 
     if not completed:
-        used_fallback = True
+        fallback_reason = fallback_reason or f"TurnBudgetExhausted@turn{turn_budget}"
         if not toolbox.hypothesis_ids:
             _run_offline_strategy(toolbox)
         if not agent_summary:
             agent_summary = "模型调用中断或触及安全降级条件，已切换离线优先级策略生成候选假设。"
 
-    audit_mode = "offline_fallback" if used_fallback else "autonomous_live"
+    audit_mode = "offline_fallback" if fallback_reason else "autonomous_live"
     return {
         "task_id": task_id,
         "audit_mode": audit_mode,
+        "fallback_reason": fallback_reason,
         "agent_turns": agent_turns,
         "tool_calls": tool_calls,
         "probes_sent": toolbox.probes_sent,

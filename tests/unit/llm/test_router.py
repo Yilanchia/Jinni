@@ -16,6 +16,7 @@ from jinni.llm.router import (
     FakeLLMProvider,
     LLMBudgetExhausted,
     LLMDegradedToHuman,
+    LLMOutputTruncated,
     LLMResponse,
     LLMRouter,
     LLMRouterError,
@@ -278,3 +279,49 @@ def test_openai_compatible_provider_http_handling() -> None:
 
         with pytest.raises(LLMRouterError):
             prov.call(req)
+
+
+@pytest.mark.parametrize("content", [None, "", "   "])
+def test_empty_length_completion_is_truncated(content: str | None) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        choice = {"finish_reason": "length", "message": {"content": content}}
+        return httpx.Response(200, json={"choices": [choice]})
+
+    with OpenAICompatibleProvider(
+        base_url="https://llm.local/v1", api_key="test-key", transport=httpx.MockTransport(handler)
+    ) as prov, pytest.raises(LLMOutputTruncated):
+        prov.call(ProviderRequest(model="test", tier="WORKER", messages=()))
+
+
+def test_openai_compatible_provider_merges_extra_body() -> None:
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": '{"ok": true}'},
+                    }
+                ]
+            },
+        )
+
+    with OpenAICompatibleProvider(
+        base_url="https://llm.local/v1",
+        api_key="test-key",
+        transport=httpx.MockTransport(handler),
+    ) as prov:
+        resp = prov.call(
+            ProviderRequest(
+                model="deepseek-flash",
+                tier="WORKER",
+                messages=({"role": "user", "content": "hi"},),
+                extra_body={"reasoning_effort": "none"},
+            )
+        )
+        assert resp.content == '{"ok": true}'
+    assert captured[0]["reasoning_effort"] == "none"

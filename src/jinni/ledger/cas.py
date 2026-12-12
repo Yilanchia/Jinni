@@ -54,7 +54,7 @@ def _warn_dir_fsync(exc: OSError) -> None:
         if _dir_fsync_warned:
             return
         _dir_fsync_warned = True
-    _log.warning("directory fsync unsupported, degrading to no-op: %s", exc)
+    _log.debug("directory fsync unsupported, degrading to no-op: %s", exc)
 
 
 class Cas:

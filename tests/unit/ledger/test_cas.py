@@ -121,11 +121,12 @@ def test_dir_fsync_degrades_with_log(
 
     monkeypatch.setattr(os, "open", fake_open)
     c = Cas(tmp_path)
-    with caplog.at_level(logging.WARNING, logger="jinni"):
+    with caplog.at_level(logging.DEBUG, logger="jinni"):
         c.put(b"a")
         c.put(b"b")
     msgs = [r for r in caplog.records if "directory fsync" in r.getMessage()]
     assert len(msgs) == 1  # 只记录一次
+    assert msgs[0].levelno == logging.DEBUG
     assert c.verify(sha(b"a")) and c.verify(sha(b"b"))
 
 

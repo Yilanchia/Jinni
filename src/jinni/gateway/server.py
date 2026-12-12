@@ -608,6 +608,7 @@ class GatewayEngine:
             receipt = ExecuteReceipt(
                 intent_id=req.intent_id,
                 outcome=Outcome.TRANSPORT_ERROR,
+                response_headers_sanitized={"x-jinni-transport-error": "DnsResolutionError"},
                 elapsed_ms=max(0, self._clock.now_ms() - start_ms),
                 attempt=1,
             )
@@ -724,6 +725,9 @@ class GatewayEngine:
                 outcome=Outcome.TRANSPORT_ERROR,
                 resolved_ip=target.resolved_ip,
                 tls_verified=False if tls_err else None,
+                response_headers_sanitized={
+                    "x-jinni-transport-error": "TlsError" if tls_err else type(exc).__name__
+                },
                 elapsed_ms=max(0, self._clock.now_ms() - start_ms),
                 attempt=1,
             )
@@ -823,6 +827,7 @@ class GatewayEngine:
                 outcome=Outcome.TRANSPORT_ERROR,
                 resolved_ip=resolved_ip,
                 tls_verified=tls_verified,
+                response_headers_sanitized={"x-jinni-transport-error": "ResponseSanitizedBlock"},
                 elapsed_ms=elapsed_ms,
                 attempt=1,
             )

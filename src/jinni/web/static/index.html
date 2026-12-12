@@ -117,10 +117,11 @@
         <div class="findings-toolbar">
           <select id="finding-task" class="search-input" aria-label="按任务筛选结论"><option value="">全部任务</option></select>
           <div id="filters" class="filters" role="group" aria-label="结论状态筛选"></div>
+          <label><input id="hide-demo" type="checkbox"> 隐藏演示数据</label>
           <input id="finding-search" class="search-input" type="search" placeholder="搜索标题、接口或原因…" aria-label="过滤结论">
         </div>
         <div class="split-pane">
-          <div id="finding-cards" class="finding-list" role="listbox" aria-label="结论列表"></div>
+          <div id="finding-cards" class="finding-list" role="region" aria-label="按任务分组的结论"></div>
           <div id="finding-detail" class="finding-detail"></div>
         </div>
       </section>
@@ -310,6 +311,39 @@
     <div id="command-list" role="listbox" aria-label="可用命令"></div>
     <footer><span>↑ ↓ 选择</span><span>Enter 执行</span><span>Esc 关闭</span></footer>
   </dialog>
+  <dialog id="report-dialog" aria-labelledby="report-heading">
+    <header class="report-head">
+      <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h8l5 5v15H5V2zM14 2v6h5M9 12h6M9 16h5"/></svg>
+      <div>
+        <h2 id="report-heading">SRC 报告预览</h2>
+        <p id="report-name"></p>
+      </div>
+      <button type="button" class="btn" id="report-close" aria-label="关闭报告预览" autofocus>关闭 <kbd>Esc</kbd></button>
+    </header>
+    <div class="report-tools">
+      <div class="report-tabs" role="group" aria-label="阅读方式">
+        <button type="button" id="report-read" aria-pressed="true">预览</button>
+        <button type="button" id="report-raw" aria-pressed="false">Markdown 原文</button>
+      </div>
+      <label id="report-scope"><input type="checkbox" id="only-confirmed">仅导出已确认（CONFIRMED）</label>
+    </div>
+    <div class="report-layout">
+      <aside id="report-index" aria-label="报告目录"></aside>
+      <div id="report-scroll" tabindex="0" aria-label="报告内容">
+        <article id="report-preview"></article>
+        <pre id="report-source" hidden></pre>
+        <div id="report-status" role="status"></div>
+      </div>
+    </div>
+    <footer class="report-footer">
+      <span id="report-count" aria-live="polite"></span>
+      <button type="button" id="report-json" class="btn">下载 .json</button>
+      <button type="button" id="report-md" class="btn">下载 .md</button>
+      <button type="button" id="report-copy" class="btn primary">复制 Markdown</button>
+    </footer>
+    <div id="report-toast" role="status" aria-live="polite"></div>
+  </dialog>
+
   <dialog id="drawer" class="drawer" aria-label="L2 证据溯源">
     <div class="drawer-head">
       <h2>L2 原始切片溯源</h2>

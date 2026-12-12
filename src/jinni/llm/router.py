@@ -20,7 +20,7 @@ import random
 import sqlite3
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
 from jinni.common.clock import Clock
@@ -51,6 +51,7 @@ __all__ = [
     "LLMBudgetPrechecker",
     "LLMBudgetRecorder",
     "LLMDegradedToHuman",
+    "LLMOutputTruncated",
     "LLMProvider",
     "LLMResponse",
     "LLMRouter",
@@ -67,6 +68,10 @@ __all__ = [
 ]
 
 
+class LLMOutputTruncated(LLMRouterError):
+    """The completion limit was reached before any visible content."""
+
+
 @dataclass(frozen=True)
 class ProviderRequest:
     """发往底层 LLMProvider 的规范化请求对象。"""
@@ -78,6 +83,7 @@ class ProviderRequest:
     response_schema: dict[str, Any] | None = None
     temperature: float = 0.0
     max_tokens: int | None = None
+    extra_body: dict[str, Any] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -290,6 +296,8 @@ class OpenAICompatibleProvider:
                     "schema": req.response_schema,
                 },
             }
+        if req.extra_body:
+            payload.update(req.extra_body)
 
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -319,6 +327,9 @@ class OpenAICompatibleProvider:
             msg = choice["message"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LLMRouterError(f"malformed OpenAI-compatible response: {exc}") from exc
+
+        if choice.get("finish_reason") == "length" and not str(msg.get("content") or "").strip():
+            raise LLMOutputTruncated("completion limit reached without content")
 
         usage = data.get("usage") or {}
         raw_tc = msg.get("tool_calls") or []
