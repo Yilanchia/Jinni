@@ -218,6 +218,25 @@ def create_app(
     def rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         return [dict(r) for r in read_all(db, sql, params)]
 
+    def _task_meta_map() -> dict[str, dict[str, Any]]:
+        meta: dict[str, dict[str, Any]] = {}
+        for tr in rows("SELECT task_id, name, state, scope_json, updated_at FROM tasks"):
+            hosts: list[str] = []
+            try:
+                sc = json.loads(str(tr.get("scope_json") or "{}"))
+                if isinstance(sc, dict):
+                    hosts = [str(h) for h in (sc.get("allowed_hosts") or []) if h]
+            except ValueError:
+                hosts = []
+            meta[str(tr["task_id"])] = {
+                "task_id": str(tr["task_id"]),
+                "task_name": str(tr["name"]),
+                "task_state": str(tr["state"]),
+                "target_hosts": hosts,
+                "updated_at": int(tr["updated_at"] or 0),
+            }
+        return meta
+
     def findings_data() -> list[dict[str, Any]]:
         result = []
         query = "SELECT task_id,record_json FROM findings ORDER BY created_at DESC"
@@ -449,27 +468,138 @@ def create_app(
         )
 
     @app.get("/api/findings")
-    def findings(status: str | None = None) -> Response:
+    def findings(status: str | None = None, task_id: str | None = None) -> Response:
         records = findings_data()
-        return checked({"findings": [r for r in records if not status or r["status"] == status]})
-
-    @app.get("/api/inbox")
-    def inbox() -> Response:
+        tmeta = _task_meta_map()
+        clean_tid = str(task_id or "").strip()
+        filtered = [
+            r
+            for r in records
+            if (not status or r["status"] == status)
+            and (not clean_tid or r["task_id"] == clean_tid)
+        ]
         return checked(
             {
-                "findings": [
-                    r for r in findings_data() if r["status"] in ("NEEDS_HUMAN_INPUT", "UNKNOWN")
-                ],
-                "unknown_hypotheses": rows(
-                    "SELECT task_id,node_id,title,detail_json FROM ptg_nodes"
-                    " WHERE type='Hypothesis' AND status='UNKNOWN'"
-                ),
-                "unknown_intents": rows(
-                    "SELECT task_id,intent_id,hypothesis_id,status FROM step_intents"
-                    " WHERE " + UNRESOLVED_INTENT
-                ),
-                "resumable_hypotheses": list_resumable_hypotheses(db),
+                "findings": filtered,
+                "task_names": {tid: info["task_name"] for tid, info in tmeta.items()},
             }
+        )
+
+    def _build_task_groups(
+        *,
+        task_id_filter: str = "",
+        include_indeterminate: bool = False,
+    ) -> dict[str, Any]:
+        all_records = findings_data()
+        tmeta = _task_meta_map()
+
+        pending_findings = [
+            r
+            for r in all_records
+            if r["status"] in ("NEEDS_HUMAN_INPUT", "UNKNOWN")
+            and (not task_id_filter or r["task_id"] == task_id_filter)
+        ]
+        indeterminate_findings = (
+            [
+                r
+                for r in all_records
+                if r["status"] == "INDETERMINATE"
+                and (not task_id_filter or r["task_id"] == task_id_filter)
+            ]
+            if include_indeterminate
+            else []
+        )
+        unk_hyps = rows(
+            "SELECT task_id,node_id,title,detail_json FROM ptg_nodes"
+            " WHERE type='Hypothesis' AND status='UNKNOWN'"
+        )
+        unk_ints = rows(
+            "SELECT task_id,intent_id,hypothesis_id,status FROM step_intents"
+            " WHERE " + UNRESOLVED_INTENT
+        )
+        resumables = list_resumable_hypotheses(db)
+        if task_id_filter:
+            unk_hyps = [h for h in unk_hyps if h["task_id"] == task_id_filter]
+            unk_ints = [i for i in unk_ints if i["task_id"] == task_id_filter]
+            resumables = [x for x in resumables if x["task_id"] == task_id_filter]
+
+        groups: dict[str, dict[str, Any]] = {}
+
+        def _grp(tid_key: str) -> dict[str, Any]:
+            if tid_key not in groups:
+                info = tmeta.get(tid_key) or {
+                    "task_id": tid_key,
+                    "task_name": tid_key,
+                    "task_state": "UNKNOWN",
+                    "target_hosts": [],
+                    "updated_at": 0,
+                }
+                groups[tid_key] = {
+                    **info,
+                    "findings": [],
+                    "indeterminate_findings": [],
+                    "unknown_hypotheses": [],
+                    "unknown_intents": [],
+                    "resumable_hypotheses": [],
+                    "pending_count": 0,
+                }
+            return groups[tid_key]
+
+        for f in pending_findings:
+            _grp(str(f["task_id"]))["findings"].append(f)
+        for f in indeterminate_findings:
+            _grp(str(f["task_id"]))["indeterminate_findings"].append(f)
+        for h in unk_hyps:
+            _grp(str(h["task_id"]))["unknown_hypotheses"].append(h)
+        for it in unk_ints:
+            _grp(str(it["task_id"]))["unknown_intents"].append(it)
+        for r in resumables:
+            _grp(str(r["task_id"]))["resumable_hypotheses"].append(r)
+
+        task_groups = list(groups.values())
+        for g in task_groups:
+            g["pending_count"] = (
+                len(g["findings"])
+                + len(g["indeterminate_findings"])
+                + len(g["unknown_hypotheses"])
+                + len(g["unknown_intents"])
+                + len(g["resumable_hypotheses"])
+            )
+        task_groups.sort(
+            key=lambda g: (-int(g["pending_count"]), -int(g.get("updated_at") or 0))
+        )
+        return {
+            "findings": pending_findings,
+            "indeterminate_findings": indeterminate_findings,
+            "unknown_hypotheses": unk_hyps,
+            "unknown_intents": unk_ints,
+            "resumable_hypotheses": resumables,
+            "task_groups": task_groups,
+        }
+
+    @app.get("/api/inbox")
+    def inbox(task_id: str | None = None) -> Response:
+        data = _build_task_groups(
+            task_id_filter=str(task_id or "").strip(),
+            include_indeterminate=False,
+        )
+        return checked(
+            {
+                "findings": data["findings"],
+                "unknown_hypotheses": data["unknown_hypotheses"],
+                "unknown_intents": data["unknown_intents"],
+                "resumable_hypotheses": data["resumable_hypotheses"],
+                "task_groups": data["task_groups"],
+            }
+        )
+
+    @app.get("/api/review/by-task")
+    def review_by_task(task_id: str | None = None) -> Response:
+        return checked(
+            _build_task_groups(
+                task_id_filter=str(task_id or "").strip(),
+                include_indeterminate=True,
+            )
         )
 
     @app.post("/api/tasks/{task_id}/resume")
@@ -1504,8 +1634,8 @@ def create_app(
                     webapi_res = _execute_webapi_autonomous(
                         tid,
                         scheme=mission_scheme,
-                        max_turns=12,
-                        max_probes=16,
+                        max_turns=16,
+                        max_probes=24,
                         can_probe=has_gw,
                         handle=handle,
                         focus_hint=focus_hint,
@@ -2001,12 +2131,12 @@ def create_app(
             scheme = str(body.get("scheme") or "https").strip().lower()
             if scheme not in ("https", "http"):
                 raise ValueError("scheme must be https or http")
-            max_turns = int(body.get("max_turns", 12))
-            if not 1 <= max_turns <= 24:
-                raise ValueError("max_turns must be in 1..24")
-            max_probes = int(body.get("max_probes", 16))
-            if not 0 <= max_probes <= 30:
-                raise ValueError("max_probes must be in 0..30")
+            max_turns = int(body.get("max_turns", 16))
+            if not 1 <= max_turns <= 30:
+                raise ValueError("max_turns must be in 1..30")
+            max_probes = int(body.get("max_probes", 24))
+            if not 0 <= max_probes <= 40:
+                raise ValueError("max_probes must be in 0..40")
             scan(body)
         except (ValueError, KeyError, TypeError, JinniError):
             raise HTTPException(400, "Invalid run-autonomous parameters") from None

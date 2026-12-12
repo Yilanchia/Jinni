@@ -93,8 +93,28 @@ _ALLOWED_WEBAPI_ACTIONS: frozenset[str] = frozenset(
     }
 )
 _SAFE_RESPONSE_HEADERS: frozenset[str] = frozenset(
-    {"content-type", "cache-control", "x-request-id", "location"}
+    {
+        "content-type",
+        "cache-control",
+        "x-request-id",
+        "location",
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "access-control-allow-methods",
+        "www-authenticate",
+        "server",
+        "x-powered-by",
+        "content-security-policy",
+        "x-frame-options",
+        "strict-transport-security",
+        "vary",
+    }
 )
+_STATIC_HINT_EXT_RE = re.compile(
+    r"\.(?:css|map|png|jpe?g|gif|svg|ico|woff2?|ttf|webp|mp4|pdf)$",
+    re.IGNORECASE,
+)
+_INLINE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./{}-]{2,120}$")
 _PATH_PLACEHOLDER_RE = re.compile(r"\{([^}]+)\}")
 _SENSITIVE_PATH_KW_RE = re.compile(
     r"(?:admin|billing|invoice|order|account|profile|user|export|secret|internal|debug)",
@@ -104,10 +124,10 @@ _COVERED_RESULTS: frozenset[str] = frozenset({"none", "skip", "verified"})
 _WRITE_HTTP_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 _WEBAPI_AGENT_SYSTEM_PROMPT = (
-    "你是 Jinni 本地授权安全研究平台（防御性访问控制与越权审计引擎）的自主研究大脑 2.0，"
-    "采用假设驱动的 ReAct 深度推理与取证模式。\n"
+    "你是 Jinni 本地授权安全研究平台（防御性访问控制与越权审计引擎）的自主研究大脑 3.0，"
+    "采用假设驱动的 ReAct 深度推理与并发批量取证模式。\n"
     "所有目标均已通过作用域校验与书面授权，只读探针与差分实证由网关与隔离金库受控执行。\n"
-    "你只能在以下白名单工具中单轮选择 1 个调用，或调用 finish 结束：\n"
+    "工具清单（每轮可输出 1 个 action，或用 actions 数组单轮并发推进最多 4 个互补只读步骤）：\n"
     '1. "list_endpoints": {"filter_text": "<可选过滤关键字>", "limit": 30}'
     "（按攻击面排序分降序，score 仅用于优先切入而非漏洞定性）\n"
     '2. "inspect_endpoint": {"endpoint_node_id": "<node_id>"}\n'
@@ -118,8 +138,8 @@ _WEBAPI_AGENT_SYSTEM_PROMPT = (
     '6. "probe_url": {"path": "<域内路径如 /api/v2/admin/users/1 或完整同域URL>", '
     '"principal": "<主体名，默认 anon>", "method": "GET"|"HEAD"|"OPTIONS", '
     '"query_params": {"<键>": "<值>"}, "host": "<可选同Scope主机>"}\n'
-    "（自由只读探索工具：可直接验证你推理出的新路径、相邻接口、版本回退、参数变形或隐藏管理路由；"
-    "命中非 404 接口将自动写入 EKG 图谱并返回 discovered_endpoint_node_id 供立即提案验证）\n"
+    "（自由只读探索工具：验证推理出的新路径、相邻接口、版本回退、隐藏路由与 CORS/鉴权头；"
+    "响应自带 headers 与 discovered_hints 线索，命中非 404 自动入图并返回 node_id）\n"
     '7. "propose_hypothesis": {"endpoint_node_id": "<node_id>", '
     '"vuln_class": "BOLA"|"BFLA"|"UNAUTH", "title": "<简洁中文标题>", '
     '"rationale": "<结合探针或灰盒线索的依据>", "risk": "READ_ONLY"|"STATE_MUTATING", '
@@ -133,17 +153,16 @@ _WEBAPI_AGENT_SYSTEM_PROMPT = (
     '10. "get_coverage": {"asset_filter": "<可选过滤>", "limit": 30}\n'
     '11. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
     "自主深度思考与止损纪律：\n"
-    "- 不要拘泥于固定顺序：主动结合重点关注方向、响应报错、资源 ID 规律与相邻版本形成新假设，"
-    "善用 probe_url 发散验证后再用 propose_hypothesis + verify_hypothesis 闭环实证。\n"
+    "- 放开多路径推理：结合重点方向、CORS/WWW-Authenticate/CSP 安全头、响应报错与 "
+    "discovered_hints 关联线索做跨接口推理；支持单轮用 actions 并行对比多主体或并行探测多线索。\n"
     "- 绝不可直接宣称 CONFIRMED；漏洞实证必须留给 verify_hypothesis 或人工写操作审批。\n"
-    "- 优先切入 surface_score 最高且 coverage_status 为 untested 的资产，一次聚焦一条假设深挖。\n"
-    '- 同一端点连续 2 次探测/验证无新进展，立刻调用 record_coverage(..., result="skip") '
-    "记录卡点并换向。\n"
+    '- 同一端点连续 2 次探测/验证无新进展，立刻调用 record_coverage(..., result="skip") 换向。\n'
     "- probe_readonly 与 probe_url 仅允许 GET/HEAD/OPTIONS 且严禁越出授权 Scope；"
     '写端点请直接调用 propose_hypothesis(..., risk="STATE_MUTATING") 等待审批。\n'
-    "- 每一轮严格只输出单个合法 JSON 对象：\n"
-    '  工具轮：{"thought": "<自由分析与策略>", "action": "<tool_name>", "args": {...}}\n'
-    '  或结束轮：{"thought": "<总结>", "action": "finish", "summary": "...", "next_steps": [...]}'
+    "- 每一轮严格输出单个合法 JSON 对象：\n"
+    '  单动作：{"thought": "<分析与策略>", "action": "<tool_name>", "args": {...}}\n'
+    '  多动作：{"thought": "<并行规划>", "actions": [{"action": "...", "args": {...}}, ...]}\n'
+    '  或结束：{"thought": "<总结>", "action": "finish", "summary": "...", "next_steps": [...]}'
 )
 
 
@@ -468,6 +487,48 @@ class WebApiToolbox:
             "available_probe_principals": sorted(self._allowed_principals),
         }
 
+    def _extract_inline_hints(self, body_text: str) -> list[str]:
+        if not body_text:
+            return []
+        hints: list[str] = []
+        seen: set[str] = set()
+        head_low = body_text[:600].lower()
+        if any(tag in head_low for tag in ("<html", "<script", "<a ", "<form")):
+            try:
+                host = self._default_target_host()
+                scripts, links = extract_from_html(
+                    body_text, origin=f"{self._scheme}://{host}", scope=self._scope, max_scripts=4
+                )
+                for p in [*links, *scripts]:
+                    if p not in seen:
+                        seen.add(p)
+                        hints.append(p)
+                        if len(hints) >= 10:
+                            return hints
+            except ValueError:
+                pass
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(body_text)
+            stack: list[Any] = [parsed]
+            while stack and len(hints) < 10:
+                cur = stack.pop()
+                if isinstance(cur, str):
+                    cand = cur.strip()
+                    if (
+                        _INLINE_PATH_RE.fullmatch(cand)
+                        and ".." not in cand.split("/")
+                        and "//" not in cand
+                        and not _STATIC_HINT_EXT_RE.search(cand)
+                        and cand not in seen
+                    ):
+                        seen.add(cand)
+                        hints.append(cand)
+                elif isinstance(cur, dict):
+                    stack.extend(list(cur.values())[:24])
+                elif isinstance(cur, list):
+                    stack.extend(cur[:24])
+        return hints
+
     def _build_and_record_probe_obs(
         self,
         *,
@@ -488,13 +549,14 @@ class WebApiToolbox:
             with contextlib.suppress(ValueError):
                 parsed_body = json.loads(body_text)
                 if isinstance(parsed_body, dict):
-                    json_keys = [str(k)[:50] for k in list(parsed_body.keys())[:20]]
+                    json_keys = [str(k)[:50] for k in list(parsed_body.keys())[:24]]
 
         safe_headers = {
-            k.lower(): str(v)[:120]
+            k.lower(): str(v)[:180]
             for k, v in exec_rcp.response_headers_sanitized.items()
             if k.lower() in _SAFE_RESPONSE_HEADERS
         }
+        discovered_hints = self._extract_inline_hints(body_text)
         obs: dict[str, Any] = {
             **extra,
             "principal": principal,
@@ -506,7 +568,8 @@ class WebApiToolbox:
             "artifact_id": art_id,
             "headers": safe_headers,
             "json_keys": json_keys,
-            "body_preview": body_text[:1200],
+            "discovered_hints": discovered_hints,
+            "body_preview": body_text[:3200],
         }
         self._scan(obs)
         with contextlib.suppress(ValueError):
@@ -1260,9 +1323,9 @@ def _record_webapi_agent_step(
 
 
 def _window_messages(messages: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
-    if len(messages) <= 18:
+    if len(messages) <= 24:
         return tuple(messages)
-    return tuple([messages[0], messages[1], *messages[-16:]])
+    return tuple([messages[0], messages[1], *messages[-22:]])
 
 
 def _run_offline_strategy(toolbox: WebApiToolbox) -> None:
@@ -1460,9 +1523,9 @@ def run_autonomous_webapi_agent(
     scheme: str = "https",
     focus_hint: str = "",
     canaries: Sequence[str] = (),
-    max_turns: int = 14,
-    max_probes: int = 18,
-    max_verifications: int = 5,
+    max_turns: int = 20,
+    max_probes: int = 30,
+    max_verifications: int = 10,
     on_progress: Callable[[str, int, str], None] | None = None,
     check_cancelled: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
@@ -1597,8 +1660,8 @@ def run_autonomous_webapi_agent(
             tier="WORKER",
             messages=windowed,
             tools=(),
-            temperature=0.1,
-            max_tokens=1100,
+            temperature=0.2,
+            max_tokens=2400,
         )
 
         called_this_turn = False
@@ -1613,7 +1676,7 @@ def run_autonomous_webapi_agent(
                 with OpenAICompatibleProvider(
                     base_url=wcfg.base_url,
                     api_key=wcfg.api_key,
-                    timeout_s=25.0,
+                    timeout_s=45.0,
                 ) as prov:
                     resp = prov.call(req)
             called_this_turn = True
@@ -1663,8 +1726,20 @@ def run_autonomous_webapi_agent(
             )
             continue
 
-        action = str(parsed.get("action") or "").strip()
-        if action not in _ALLOWED_WEBAPI_ACTIONS:
+        action_items: list[dict[str, Any]] = []
+        raw_batch = parsed.get("actions")
+        if isinstance(raw_batch, list) and raw_batch:
+            for item in raw_batch[:4]:
+                if isinstance(item, dict):
+                    act_name = str(item.get("action") or "").strip()
+                    if act_name in _ALLOWED_WEBAPI_ACTIONS:
+                        action_items.append(item)
+        else:
+            single_action = str(parsed.get("action") or "").strip()
+            if single_action in _ALLOWED_WEBAPI_ACTIONS:
+                action_items.append(parsed)
+
+        if not action_items:
             _charge_webapi_agent_budget(
                 db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="FAILED"
             )
@@ -1677,7 +1752,7 @@ def run_autonomous_webapi_agent(
                 {
                     "role": "user",
                     "content": (
-                        f"未知 action={action!r}；仅可使用 list_endpoints / inspect_endpoint / "
+                        "未知 action/actions；仅可使用 list_endpoints / inspect_endpoint / "
                         "list_findings / list_principals / probe_readonly / probe_url / "
                         "propose_hypothesis / verify_hypothesis / record_coverage / "
                         "get_coverage / finish。"
@@ -1690,58 +1765,84 @@ def run_autonomous_webapi_agent(
         _charge_webapi_agent_budget(
             db, task_id, prompt_tokens=p_tok, completion_tokens=c_tok, reason="OK"
         )
-        thought = str(parsed.get("thought") or "").strip()[:300]
+        thought = str(parsed.get("thought") or "").strip()[:800]
 
-        if action == "finish":
-            agent_summary = str(parsed.get("summary") or thought).strip()[:500]
-            raw_next = parsed.get("next_steps")
-            if isinstance(raw_next, list):
-                next_steps = [str(s).strip()[:160] for s in raw_next[:6] if str(s).strip()]
+        batch_results: list[dict[str, Any]] = []
+        leak_aborted = False
+        for idx, item in enumerate(action_items):
+            act_name = str(item.get("action") or "").strip()
+            if act_name == "finish":
+                agent_summary = str(
+                    item.get("summary") or parsed.get("summary") or thought
+                ).strip()[:500]
+                raw_next = item.get("next_steps") or parsed.get("next_steps")
+                if isinstance(raw_next, list):
+                    next_steps = [str(s).strip()[:160] for s in raw_next[:6] if str(s).strip()]
+                step_rec = {
+                    "turn": turn,
+                    "thought": thought[:240],
+                    "action": "finish",
+                    "args": {"hypotheses_proposed": len(toolbox.hypothesis_ids)},
+                    "observation_preview": agent_summary[:200],
+                }
+                try:
+                    _record_webapi_agent_step(db, task_id, payload=step_rec, canaries=all_canaries)
+                except CredentialLeakError:
+                    leak_aborted = True
+                    break
+                completed = True
+                break
+
+            args = item.get("args") if isinstance(item.get("args"), dict) else {}
+            try:
+                obs = toolbox.dispatch(act_name, args)
+                obs_json = json.dumps(obs, ensure_ascii=False)
+                assert_no_credentials(obs_json, canaries=all_canaries)
+            except CredentialLeakError:
+                leak_aborted = True
+                break
+
+            tool_calls += 1
             step_rec = {
                 "turn": turn,
+                "batch_index": idx,
                 "thought": thought[:240],
-                "action": "finish",
-                "args": {"hypotheses_proposed": len(toolbox.hypothesis_ids)},
-                "observation_preview": agent_summary[:200],
+                "action": act_name,
+                "args": {str(k)[:40]: str(v)[:120] for k, v in list(args.items())[:5]},
+                "observation_preview": obs_json[:200],
             }
             try:
                 _record_webapi_agent_step(db, task_id, payload=step_rec, canaries=all_canaries)
             except CredentialLeakError:
-                used_fallback = True
+                leak_aborted = True
                 break
-            completed = True
-            break
+            batch_results.append({"action": act_name, "result": obs})
 
-        args = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
-        try:
-            obs = toolbox.dispatch(action, args)
-            obs_json = json.dumps(obs, ensure_ascii=False)
-            assert_no_credentials(obs_json, canaries=all_canaries)
-        except CredentialLeakError:
+        if leak_aborted:
             used_fallback = True
             break
-
-        tool_calls += 1
-        step_rec = {
-            "turn": turn,
-            "thought": thought[:240],
-            "action": action,
-            "args": {str(k)[:40]: str(v)[:120] for k, v in list(args.items())[:5]},
-            "observation_preview": obs_json[:200],
-        }
-        try:
-            _record_webapi_agent_step(db, task_id, payload=step_rec, canaries=all_canaries)
-        except CredentialLeakError:
-            used_fallback = True
+        if completed:
             break
 
-        messages.append({"role": "assistant", "content": raw_text[:1000]})
-        messages.append(
-            {
-                "role": "user",
-                "content": f"工具 `{action}` 返回结果：\n{obs_json[:4500]}",
-            }
-        )
+        messages.append({"role": "assistant", "content": raw_text[:1500]})
+        if len(batch_results) == 1:
+            act_lbl = batch_results[0]["action"]
+            single_obs = json.dumps(batch_results[0]["result"], ensure_ascii=False)
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"工具 `{act_lbl}` 返回结果：\n{single_obs[:6500]}",
+                }
+            )
+        else:
+            multi_obs = json.dumps(batch_results, ensure_ascii=False)
+            n_items = len(batch_results)
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"批量工具返回结果（共 {n_items} 项）：\n{multi_obs[:8000]}",
+                }
+            )
 
     if not completed:
         used_fallback = True
