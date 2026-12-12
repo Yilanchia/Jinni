@@ -64,6 +64,8 @@ _CHAT_SYSTEM_PROMPT = (
     "优先直接对话收敛，不要让用户繁琐手动填表；请生成清晰的《一键托管计划单》并附带"
     " `launch_mission` 动作卡（填入规范化 `target_host`、`scheme` 与 `focus_hint`）"
     "供用户点击确认后自动建项、域内自动只读发现并托管执行（不要声称已经开始发包）。\n"
+    "输出篇幅要求：回复务必重点先行、精炼易读（通常控制在 400 字以内，条理分明地列 2~4 条要点），"
+    "切忌大段铺陈导致输出被截断；所有 JSON 键必须完整闭合。\n"
     "请严格输出单个 JSON 对象（不要加多余前缀）：\n"
     '{"reply": "<简体中文回复，支持清晰分点>", '
     '"suggested_actions": [{"type": "...", "label": "<按钮中文名>", "params": {...}}]}'
@@ -858,6 +860,32 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
     return {"reply": "\n".join(lines), "suggested_actions": actions, "mode": "offline"}
 
 
+_PARTIAL_REPLY_RE = re.compile(r'"reply"\s*:\s*"((?:\\.|[^"\\])*)', re.DOTALL)
+
+
+def _extract_partial_reply(raw_text: str) -> str | None:
+    """当 LLM 因 token 上限导致 JSON 未闭合时，安全提取并反转义 reply 文本。"""
+    stripped = strip_json_fence(raw_text).strip()
+    m = _PARTIAL_REPLY_RE.search(stripped)
+    if not m:
+        return None
+    escaped_body = m.group(1)
+    # 去掉尾部残留的半个反斜杠转义符
+    if escaped_body.endswith("\\") and not escaped_body.endswith("\\\\"):
+        escaped_body = escaped_body[:-1]
+    try:
+        decoded = json.loads('"' + escaped_body + '"')
+    except json.JSONDecodeError:
+        decoded = (
+            escaped_body.replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace('\\"', '"')
+            .replace("\\\\", "\\")
+        )
+    text = str(decoded).strip()
+    return text or None
+
+
 def handle_chat_turn(
     db_path: Path,
     message: str,
@@ -919,7 +947,7 @@ def handle_chat_turn(
         messages=tuple(messages),
         tools=(),
         temperature=0.2,
-        max_tokens=1024,
+        max_tokens=3072,
     )
 
     try:
@@ -931,7 +959,7 @@ def handle_chat_turn(
             with OpenAICompatibleProvider(
                 base_url=worker_cfg.base_url,
                 api_key=worker_cfg.api_key,
-                timeout_s=20.0,
+                timeout_s=45.0,
             ) as prov:
                 resp = prov.call(req)
 
@@ -945,16 +973,31 @@ def handle_chat_turn(
         except json.JSONDecodeError:
             parsed = None
 
+        hit_length = str(getattr(resp, "finish_reason", "") or "").lower() == "length"
         if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str):
             reply_text = parsed["reply"].strip()
             if not reply_text:
                 raise ValueError("empty reply field")
+            if hit_length:
+                reply_text = reply_text + "\n\n（内容较长已自动精简，如需展开某一项请直接追问）"
             assert_no_credentials(reply_text, canaries=all_canaries)
             actions = sanitize_actions(parsed.get("suggested_actions"), canaries=all_canaries)
             return {"reply": reply_text, "suggested_actions": actions, "mode": "live"}
 
+        partial_reply = _extract_partial_reply(raw_text)
+        if partial_reply is not None:
+            assert_no_credentials(partial_reply, canaries=all_canaries)
+            if hit_length or len(raw_text) > 500:
+                partial_reply = (
+                    partial_reply + "\n\n（内容较长已自动收尾，如需继续展开请直接追问）"
+                )
+            return {"reply": partial_reply, "suggested_actions": [], "mode": "live"}
+
         # 若模型偶发未按 JSON 包裹直接输出文本，经安全扫描后依然可用
-        return {"reply": raw_text[:4000], "suggested_actions": [], "mode": "live"}
+        plain_text = raw_text[:4000]
+        if hit_length:
+            plain_text = plain_text + "\n\n（内容较长已自动收尾，如需继续展开请直接追问）"
+        return {"reply": plain_text, "suggested_actions": [], "mode": "live"}
     except (LLMRouterError, LLMTransientError, CredentialLeakError, ValueError, OSError):
         fallback = deterministic_copilot_reply(clean_msg, ctx)
         fallback["mode"] = "offline_fallback"

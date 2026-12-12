@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import re
 import tempfile
 import threading
+import uuid
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -26,6 +28,14 @@ from jinni.contracts.enums import ArtifactKind, Trust
 from jinni.contracts.finding import FindingRecord
 from jinni.contracts.ledger import BudgetLimits
 from jinni.eval.harness import run_eval
+from jinni.gateway.ratelimit import RateLimitConfig
+from jinni.gateway.scope import GatewayScope
+from jinni.gateway.server import (
+    GatewayConfig,
+    GatewayEngine,
+    LedgerApprovalVerifier,
+    LedgerIntentVerifier,
+)
 from jinni.gateway.vault import SessionVault
 from jinni.graph.ekg import EkgStore
 from jinni.kernel.coverage import query_coverage
@@ -113,6 +123,19 @@ def create_app(
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=_lifespan)
     latest_eval: dict[str, Any] | None = None
     chat_history: list[dict[str, Any]] = []
+    init_ts = SystemClock().now_ms()
+    chat_sessions: dict[str, dict[str, Any]] = {
+        "ses_default": {
+            "session_id": "ses_default",
+            "title": "默认对话",
+            "task_id": None,
+            "created_at": init_ts,
+            "updated_at": init_ts,
+            "turn_count": 0,
+            "preview": "",
+        }
+    }
+    active_session_holder: list[str] = ["ses_default"]
 
     def all_canaries() -> tuple[str, ...]:
         if not runtime_canaries:
@@ -735,8 +758,126 @@ def create_app(
             }
         )
 
+    def _ensure_session(
+        session_id: str | None = None,
+        *,
+        task_id: str | None = None,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        sid = str(session_id or "").strip() or active_session_holder[0]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid):
+            raise ValueError("invalid session_id")
+        if sid not in chat_sessions:
+            now_s = SystemClock().now_ms()
+            chat_sessions[sid] = {
+                "session_id": sid,
+                "title": (str(title or "").strip()[:40] or "新对话"),
+                "task_id": task_id,
+                "created_at": now_s,
+                "updated_at": now_s,
+                "turn_count": 0,
+                "preview": "",
+            }
+        active_session_holder[0] = sid
+        return chat_sessions[sid]
+
+    def _ordered_sessions() -> list[dict[str, Any]]:
+        return sorted(
+            (dict(s) for s in chat_sessions.values()),
+            key=lambda s: int(s["updated_at"]),
+            reverse=True,
+        )
+
+    @app.get("/api/chat/sessions")
+    def list_chat_sessions() -> Response:
+        with actions:
+            sessions = _ordered_sessions()
+            active_sid = active_session_holder[0]
+        return checked({"sessions": sessions, "active_session_id": active_sid})
+
+    @app.post("/api/chat/sessions")
+    async def create_chat_session(request: Request) -> Response:
+        try:
+            raw = await request.body()
+            if len(raw) > 8000:
+                raise ValueError("session payload too large")
+            body = json.loads(raw) if raw.strip() else {}
+            if not isinstance(body, dict):
+                raise ValueError("session payload must be an object")
+            raw_title = str(body.get("title") or "").strip()[:40]
+            raw_tid = body.get("task_id")
+            tid = (
+                str(raw_tid).strip()[:64] if isinstance(raw_tid, str) and raw_tid.strip() else None
+            )
+            scan(body)
+        except CredentialLeakError:
+            raise HTTPException(400, "输入包含疑似凭据，已安全拦截") from None
+        except (ValueError, KeyError, TypeError, JinniError):
+            raise HTTPException(400, "无效的会话参数") from None
+
+        sid = f"ses_{uuid.uuid4().hex[:16]}"
+        with actions:
+            session_obj = _ensure_session(sid, task_id=tid, title=raw_title or "新对话")
+            snap = dict(session_obj)
+        return checked({"session": snap, "active_session_id": sid})
+
+    @app.delete("/api/chat/sessions/{session_id}")
+    def delete_chat_session(session_id: str) -> Response:
+        clean_sid = str(session_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", clean_sid):
+            raise HTTPException(400, "无效的会话编号")
+        with actions:
+            if clean_sid not in chat_sessions:
+                raise HTTPException(404, "对话会话不存在")
+            del chat_sessions[clean_sid]
+            chat_history[:] = [t for t in chat_history if t.get("session_id") != clean_sid]
+            if not chat_sessions:
+                now_s = SystemClock().now_ms()
+                fresh_sid = f"ses_{uuid.uuid4().hex[:16]}"
+                chat_sessions[fresh_sid] = {
+                    "session_id": fresh_sid,
+                    "title": "新对话",
+                    "task_id": None,
+                    "created_at": now_s,
+                    "updated_at": now_s,
+                    "turn_count": 0,
+                    "preview": "",
+                }
+                active_session_holder[0] = fresh_sid
+            elif active_session_holder[0] == clean_sid:
+                active_session_holder[0] = _ordered_sessions()[0]["session_id"]
+            sessions = _ordered_sessions()
+            active_sid = active_session_holder[0]
+        return checked(
+            {"deleted": clean_sid, "sessions": sessions, "active_session_id": active_sid}
+        )
+
     @app.get("/api/chat/history")
-    def get_chat_history(task_id: str | None = None) -> Response:
+    def get_chat_history(task_id: str | None = None, session_id: str | None = None) -> Response:
+        clean_sid = str(session_id or "").strip() or None
+        if clean_sid:
+            with actions:
+                mem_turns = [dict(t) for t in chat_history if t.get("session_id") == clean_sid]
+            if mem_turns:
+                return checked({"session_id": clean_sid, "turns": mem_turns[-30:]})
+            if task_id:
+                ev_rows = read_all(
+                    db,
+                    "SELECT payload, ts FROM events WHERE task_id=? AND kind='CHAT_TURN'"
+                    " ORDER BY event_id DESC LIMIT 60",
+                    (task_id,),
+                )
+                turns: list[dict[str, Any]] = []
+                for r in reversed(ev_rows):
+                    try:
+                        p = json.loads(str(r["payload"]))
+                        if isinstance(p, dict) and p.get("session_id") == clean_sid:
+                            turns.append({**p, "ts": r["ts"]})
+                    except ValueError:
+                        continue
+                return checked({"session_id": clean_sid, "turns": turns[-30:]})
+            return checked({"session_id": clean_sid, "turns": []})
+
         if task_id:
             ev_rows = read_all(
                 db,
@@ -744,7 +885,7 @@ def create_app(
                 " ORDER BY event_id DESC LIMIT 30",
                 (task_id,),
             )
-            turns: list[dict[str, Any]] = []
+            turns = []
             for r in reversed(ev_rows):
                 try:
                     p = json.loads(str(r["payload"]))
@@ -773,6 +914,8 @@ def create_app(
             tid = str(raw_tid).strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
             raw_fid = body.get("finding_id")
             fid = str(raw_fid).strip() if isinstance(raw_fid, str) and raw_fid.strip() else None
+            raw_sid = body.get("session_id")
+            req_sid = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
             scan(message)
         except CredentialLeakError:
             raise HTTPException(
@@ -781,8 +924,16 @@ def create_app(
         except (ValueError, KeyError, TypeError, JinniError):
             raise HTTPException(400, "无效的对话请求") from None
 
+        with actions:
+            try:
+                sess = _ensure_session(req_sid, task_id=tid)
+            except ValueError:
+                raise HTTPException(400, "无效的会话编号") from None
+            sid = str(sess["session_id"])
+            sess_turns = [t for t in chat_history if t.get("session_id") == sid]
+
         recent_turns: list[dict[str, str]] = []
-        for item in chat_history[-6:]:
+        for item in sess_turns[-6:]:
             if isinstance(item.get("user_message"), str):
                 recent_turns.append({"role": "user", "content": item["user_message"]})
             if isinstance(item.get("reply"), str):
@@ -802,6 +953,7 @@ def create_app(
             clock = SystemClock()
             now = clock.now_ms()
             turn_entry = {
+                "session_id": sid,
                 "task_id": tid,
                 "finding_id": fid,
                 "user_message": message,
@@ -812,8 +964,18 @@ def create_app(
             }
             with actions:
                 chat_history.append(turn_entry)
-                if len(chat_history) > 40:
-                    del chat_history[: len(chat_history) - 40]
+                if len(chat_history) > 200:
+                    del chat_history[: len(chat_history) - 200]
+                if sid in chat_sessions:
+                    cur_s = chat_sessions[sid]
+                    if cur_s.get("title") in ("默认对话", "新对话"):
+                        snippet = re.sub(r"\s+", " ", message).strip()[:28]
+                        cur_s["title"] = snippet or cur_s["title"]
+                    if tid:
+                        cur_s["task_id"] = tid
+                    cur_s["updated_at"] = now
+                    cur_s["turn_count"] = int(cur_s.get("turn_count", 0)) + 1
+                    cur_s["preview"] = str(result["reply"]).strip()[:80]
                 if tid and read_one(db, "SELECT 1 FROM tasks WHERE task_id=?", (tid,)) is not None:
                     encoded = json.dumps(turn_entry, ensure_ascii=False, sort_keys=True)
                     with Writer(db) as writer:
@@ -825,7 +987,7 @@ def create_app(
                             ),
                             name="workbench_chat_turn",
                         )
-            return result
+            return {**result, "session_id": sid}
 
         try:
             res = await run_in_threadpool(execute)
@@ -1311,9 +1473,7 @@ def create_app(
                     )
                     eval_passed = rep.thresholds_passed
 
-                has_gw = egress_override is not None or (
-                    runtime_config is not None and bool(runtime_config.gateway_url)
-                )
+                has_gw = egress_override is not None or runtime_config is not None
                 recon_res: dict[str, int] = {
                     "requests_sent": 0,
                     "endpoints_discovered": 0,
@@ -1485,7 +1645,7 @@ def create_app(
         has_vault_credentials = bool(vault_principals)
 
         gateway_configured = trial_runner is not None or (
-            runtime_config is not None and bool(runtime_config.gateway_url)
+            runtime_config is not None and (bool(runtime_config.gateway_url) or has_auth_file)
         )
 
         missing_items: list[str] = []
@@ -1495,7 +1655,7 @@ def create_app(
             missing_items.append("尚未导入任何端点资产（HAR/OpenAPI/Recon/源码）")
         if not gateway_configured:
             missing_items.append(
-                "未配置出站代理 gateway_url（请通过 jinni start / jinni.toml 配置）"
+                "未配置出站代理 gateway_url 且无有效本地直连授权（请通过 jinni start 启动）"
             )
 
         warnings: list[str] = []
@@ -1639,6 +1799,50 @@ def create_app(
             return ""
         return ""
 
+    def _build_builtin_direct_egress(task_id: str, *, scheme: str) -> GatewayEngine | None:
+        """未部署独立进程外网关时，构建同 Scope/限速/Vault/写阻断的内置只读直连网关。"""
+        task_row = read_one(db, "SELECT scope_json FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None or not task_row["scope_json"]:
+            return None
+        try:
+            scope = ScopeConfig.model_validate_json(str(task_row["scope_json"]))
+            auth_file = root / "auth" / f"{task_id}.toml"
+            auth_cfg = require_authorized_scope(auth_file, scope)
+        except (OSError, ValueError, KeyError, TypeError, JinniError):
+            return None
+
+        if not scope.allowed_hosts:
+            return None
+        ports = (
+            tuple(scope.allowed_ports)
+            if scope.allowed_ports
+            else ((443,) if scheme == "https" else (80,))
+        )
+        gw_scope = GatewayScope(
+            allowed_hosts=scope.allowed_hosts,
+            excluded_hosts=scope.excluded_hosts,
+            allowed_ports=ports,
+            require_https=(scheme == "https"),
+        )
+        vault_obj: SessionVault | None = None
+        if vault_paths is not None:
+            v_file, k_file = Path(vault_paths[0]), Path(vault_paths[1])
+            if v_file.is_file() and k_file.is_file():
+                with contextlib.suppress(JinniError, OSError):
+                    vault_obj = SessionVault(v_file, k_file)
+
+        return GatewayEngine(
+            GatewayConfig(
+                scope=gw_scope,
+                rate_limit=RateLimitConfig(default_rps=float(auth_cfg.max_rps)),
+                allow_private_ips_for_testing=False,
+            ),
+            cas=cas,
+            intent_verifier=LedgerIntentVerifier(db),
+            approval_verifier=LedgerApprovalVerifier(db),
+            vault=vault_obj,
+        )
+
     def _execute_site_auto_recon(
         task_id: str,
         *,
@@ -1662,7 +1866,7 @@ def create_app(
                 on_progress=handle.update,
                 check_cancelled=handle.check_cancelled,
             )
-        if runtime_config is not None:
+        if runtime_config is not None and bool(runtime_config.gateway_url):
             from jinni.kernel.runtime import build_runtime
 
             with build_runtime(runtime_config) as rt:
@@ -1675,6 +1879,22 @@ def create_app(
                     scope=scope,
                     principals=principals,
                     egress=rt.egress,
+                    scheme=scheme,
+                    canaries=all_canaries(),
+                    on_progress=handle.update,
+                    check_cancelled=handle.check_cancelled,
+                )
+        if runtime_config is not None:
+            direct_gw = _build_builtin_direct_egress(task_id, scheme=scheme)
+            if direct_gw is not None:
+                return run_site_auto_recon(
+                    db,
+                    cas_dir=root / "blobs",
+                    task_id=task_id,
+                    target_host=target_host,
+                    scope=scope,
+                    principals=principals,
+                    egress=direct_gw,
                     scheme=scheme,
                     canaries=all_canaries(),
                     on_progress=handle.update,
@@ -1709,7 +1929,7 @@ def create_app(
                 on_progress=handle.update,
                 check_cancelled=handle.check_cancelled,
             )
-        if can_probe and runtime_config is not None:
+        if can_probe and runtime_config is not None and bool(runtime_config.gateway_url):
             from jinni.kernel.runtime import build_runtime
 
             with build_runtime(runtime_config) as rt:
@@ -1719,6 +1939,24 @@ def create_app(
                     cas_dir=root / "blobs",
                     task_id=task_id,
                     egress=rt.egress,
+                    runtime_config=runtime_config,
+                    provider_override=audit_provider,
+                    scheme=scheme,
+                    focus_hint=eff_focus,
+                    canaries=all_canaries(),
+                    max_turns=max_turns,
+                    max_probes=max_probes,
+                    on_progress=handle.update,
+                    check_cancelled=handle.check_cancelled,
+                )
+        if can_probe and runtime_config is not None:
+            direct_gw = _build_builtin_direct_egress(task_id, scheme=scheme)
+            if direct_gw is not None:
+                return run_autonomous_webapi_agent(
+                    db,
+                    cas_dir=root / "blobs",
+                    task_id=task_id,
+                    egress=direct_gw,
                     runtime_config=runtime_config,
                     provider_override=audit_provider,
                     scheme=scheme,
@@ -1775,8 +2013,7 @@ def create_app(
 
         can_probe = egress_override is not None or (
             runtime_config is not None
-            and bool(runtime_config.gateway_url)
-            and bool(readiness["has_auth_file"])
+            and (bool(runtime_config.gateway_url) or bool(readiness["has_auth_file"]))
         )
 
         def _run_autonomous_job(handle: JobHandle) -> dict[str, Any]:
