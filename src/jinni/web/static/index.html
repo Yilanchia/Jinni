@@ -10,18 +10,17 @@
 <body>
   <aside class="sidebar">
     <div class="brand">
-      <span class="brand-mark">JN</span>
+      <span class="brand-mark" aria-hidden="true">J</span>
       <span class="brand-name">jinni</span>
-      <span class="brand-ver">local</span>
+      <span class="brand-ver">本地工作台</span>
     </div>
+    <button id="new-session" class="btn primary" type="button">+ 新建对话</button>
     <nav aria-label="工作台视图">
       <button data-view="chat" class="active">
         <span>智能体对话</span>
-        <span class="nav-count" id="count-chat">AI</span>
       </button>
       <button data-view="wizard">
         <span>SRC 引导向导</span>
-        <span class="nav-count" id="count-wizard">4步</span>
       </button>
       <button data-view="overview">
         <span>任务与账本</span>
@@ -40,6 +39,11 @@
         <span class="nav-count" id="count-evaluation">—</span>
       </button>
     </nav>
+    <section id="session-panel" aria-label="历史对话">
+      <button id="session-toggle" type="button" aria-controls="session-list" aria-expanded="false">历史对话</button>
+      <h2>历史对话</h2>
+      <div id="session-list" aria-label="对话列表"></div>
+    </section>
     <div class="sidebar-foot">
       <span class="status-dot" id="runtime-dot" aria-hidden="true"></span>
       <span id="runtime-badge">127.0.0.1 · 离线账本</span>
@@ -52,8 +56,12 @@
         <h1 id="view-title">智能体对话</h1>
         <span id="notice" role="status" aria-live="polite"></span>
       </div>
+      <div class="chat-toolbar">
+        <select id="chat-task-select" class="search-input" aria-label="对话关联任务"></select>
+        <select id="chat-finding-select" class="search-input" aria-label="对话关联结论"></select>
+        <span id="chat-mode-pill" class="code-chip">离线模式</span>
+      </div>
       <div class="topbar-right">
-        <span class="kbd-hint">j/k 切换 · Esc 关闭</span>
         <button id="refresh" class="btn">刷新</button>
       </div>
     </header>
@@ -142,24 +150,21 @@
 
       <section id="chat" class="view">
         <div class="chat-shell">
-          <div class="chat-toolbar">
-            <select id="chat-task-select" class="search-input" aria-label="对话关联任务"></select>
-            <select id="chat-finding-select" class="search-input" aria-label="对话关联结论"></select>
-            <span id="chat-mode-pill" class="code-chip">离线模式</span>
+          <div id="chat-messages" class="chat-messages" role="log" aria-live="polite" aria-label="对话内容"></div>
+          <div class="composer-area">
+            <div class="chat-chips" id="chat-quick-chips">
+              <button type="button" class="btn btn-sm" data-prompt="帮我建项并托管审计本地代码库 docker/range">本地示例 · docker/range</button>
+              <button type="button" class="btn btn-sm" data-prompt="总结当前任务的漏洞结论、待人工确认项与剩余预算">总结当前进展</button>
+              <button type="button" class="btn btn-sm" data-prompt="请解释当前选中结论的推理依据、原因码与缺失证据">解释选中结论</button>
+              <button type="button" class="btn btn-sm" data-prompt="检查是否有会话过期或 CSRF 阻塞的可续跑假设">检查可续跑项</button>
+              <button type="button" class="btn btn-sm" data-prompt="我想从零跑一次授权 SRC，请给出清晰的操作步骤">了解授权流程</button>
+            </div>
+            <div class="chat-composer">
+              <textarea id="chat-input" class="chat-input" rows="2" maxlength="4000" placeholder="描述授权项目和关注重点，或问“哪些结论还需要我核实？”" aria-label="智能体对话输入"></textarea>
+              <button id="chat-send" class="btn primary" type="button" disabled>发送</button>
+            </div>
+            <div class="composer-tip">Enter 发送 · Shift + Enter 换行　请勿粘贴密码、令牌或 Cookie</div>
           </div>
-          <div class="chat-chips" id="chat-quick-chips">
-            <button type="button" class="btn btn-sm" data-prompt="帮我建项并托管审计本地代码库 docker/range">本地示例 · docker/range</button>
-            <button type="button" class="btn btn-sm" data-prompt="总结当前任务的漏洞结论、待人工确认项与剩余预算">总结当前进展</button>
-            <button type="button" class="btn btn-sm" data-prompt="请解释当前选中结论的推理依据、原因码与缺失证据">解释选中结论</button>
-            <button type="button" class="btn btn-sm" data-prompt="检查是否有会话过期或 CSRF 阻塞的可续跑假设">检查可续跑项</button>
-            <button type="button" class="btn btn-sm" data-prompt="我想从零跑一次授权 SRC，请给出清晰的操作步骤">了解授权流程</button>
-          </div>
-          <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
-          <div class="chat-composer">
-            <textarea id="chat-input" class="chat-input" rows="2" maxlength="4000" placeholder="描述授权项目和关注重点，或问“哪些结论还需要我核实？”" aria-label="智能体对话输入"></textarea>
-            <button id="chat-send" class="btn primary" type="button">发送</button>
-          </div>
-          <div class="composer-tip">Enter 发送 · Shift + Enter 换行　请勿粘贴密码、令牌或 Cookie</div>
         </div>
       </section>
 

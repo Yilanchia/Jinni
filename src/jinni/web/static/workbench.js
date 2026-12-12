@@ -13,7 +13,13 @@ let chatTurns = [];
 let jobsPollTimer = null;
 let taskNames = new Map();
 let historyRequest = 0;
-let chatScope = null;
+let activeSessionId = null;
+let sessions = [];
+let sessionVersion = 0;
+let editingSessions = false;
+let historyLoading = false;
+const drafts = new Map();
+const pendingTurns = new Map();
 const timelines = new Map();
 const taskProgress = new Map();
 
@@ -677,7 +683,7 @@ async function refresh() {
   renderEval(evaluation);
   updateCounts(overview, inbox, evaluation);
   renderRuntimeAndSelectors(overview);
-  if (chatScope !== $("chat-task-select").value) await loadChatHistory();
+  await refreshSessions();
 }
 
 function eventPayload(value) {
@@ -847,6 +853,18 @@ function renderRuntimeAndSelectors(overview) {
     if (!selectEl) return;
     const prev = selectEl.value;
     selectEl.replaceChildren();
+    if (selectEl.id === "chat-task-select") {
+      const option = el("option", "不关联任务");
+      option.value = "";
+      selectEl.append(option);
+      for (const task of overview.tasks) {
+        const opt = el("option", task.name);
+        opt.value = task.task_id;
+        selectEl.append(opt);
+      }
+      selectEl.value = taskNames.has(prev) ? prev : "";
+      return;
+    }
     if (!overview.tasks.length) {
       const opt = el("option", "暂无任务");
       opt.value = "";
@@ -876,7 +894,7 @@ function syncFindingSelect() {
     const prevF = fSelect.value;
     const activeTid = $("chat-task-select") ? $("chat-task-select").value : "";
     fSelect.replaceChildren();
-    const noneOpt = el("option", "（不绑定单条结论，聊全局）");
+    const noneOpt = el("option", "全部结论");
     noneOpt.value = "";
     fSelect.append(noneOpt);
     const filtered = activeTid ? records.filter((r) => r.task_id === activeTid) : records;
@@ -891,26 +909,140 @@ function syncFindingSelect() {
   }
 }
 
-async function loadChatHistory() {
-  const container = $("chat-messages");
-  if (!container) return;
-  const request = ++historyRequest;
-  const tid = $("chat-task-select") ? $("chat-task-select").value : "";
-  chatScope = tid;
-  chatTurns = [];
-  renderChatMessages();
-  const url = tid ? `/api/chat/history?task_id=${encodeURIComponent(tid)}` : "/api/chat/history";
-  try {
-    const res = await api(url);
-    if (request !== historyRequest) return;
-    chatTurns = res.turns || [];
-  } catch {
-    if (request !== historyRequest) return;
-    chatScope = null;
-    notice("暂时无法加载对话，请重新选择任务或刷新页面。", true);
-  }
-  renderChatMessages();
+function sessionControls() {
+  $("chat-send").disabled = !activeSessionId || historyLoading || editingSessions || pendingTurns.has(activeSessionId);
+  $("new-session").disabled = editingSessions;
+  $("chat-quick-chips").hidden = chatTurns.length > 0 || historyLoading;
+  for (const btn of $("chat-quick-chips").querySelectorAll("button")) btn.disabled = $("chat-send").disabled;
 }
+
+function renderSessions() {
+  const list = $("session-list");
+  list.replaceChildren();
+  for (const session of sessions) {
+    const id = session.session_id;
+    const current = id === activeSessionId;
+    const row = el("div", null, current ? "session current" : "session");
+    const open = el("button", null, "session-open");
+    open.type = "button";
+    open.title = session.title;
+    open.disabled = editingSessions;
+    open.setAttribute("aria-current", String(current));
+    const count = pendingTurns.has(id) ? "正在回复…" : `${session.turn_count || 0} 轮对话`;
+    const date = session.updated_at ? new Date(session.updated_at).toLocaleDateString("zh-CN", { month: "short", day: "numeric" }) : "";
+    open.append(el("strong", session.title || "新对话"), el("small", [count, date].filter(Boolean).join(" · ")));
+    open.addEventListener("click", () => {
+      switchView("chat");
+      selectSession(id);
+    });
+    const remove = el("button", "删除", "session-delete");
+    remove.type = "button";
+    remove.setAttribute("aria-label", "删除对话 " + session.title);
+    remove.disabled = editingSessions || pendingTurns.has(id);
+    remove.addEventListener("click", () => {
+      if (window.confirm(`删除「${session.title}」的对话记录？关联任务将保留。`)) editSession(id);
+    });
+    row.append(open, remove);
+    list.append(row);
+  }
+  sessionControls();
+}
+
+async function refreshSessions() {
+  if (editingSessions) return;
+  const version = ++sessionVersion;
+  const data = await api("/api/chat/sessions");
+  if (version !== sessionVersion) return;
+  sessions = data.sessions;
+  if (!sessions.some((s) => s.session_id === activeSessionId)) {
+    await selectSession(data.active_session_id || sessions[0]?.session_id);
+  } else {
+    renderSessions();
+  }
+}
+
+async function editSession(deleteId) {
+  if (editingSessions) return;
+  editingSessions = true;
+  ++sessionVersion;
+  renderSessions();
+  try {
+    if (deleteId) {
+      const data = await api(`/api/chat/sessions/${encodeURIComponent(deleteId)}`, "DELETE");
+      sessions = data.sessions;
+      drafts.delete(deleteId);
+      for (const [key, item] of timelines) {
+        if (item.origin === deleteId) timelines.delete(key);
+      }
+      if (!sessions.some((s) => s.session_id === activeSessionId)) {
+        activeSessionId = null;
+        await selectSession(data.active_session_id || sessions[0]?.session_id);
+      }
+    } else {
+      const data = await api("/api/chat/sessions", "POST", "{}");
+      sessions.unshift(data.session);
+      await selectSession(data.session.session_id, true);
+      $("session-list").scrollTop = 0;
+      $("chat-input").focus();
+    }
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    editingSessions = false;
+    renderSessions();
+  }
+}
+
+async function selectSession(id, fresh = false) {
+  const input = $("chat-input");
+  const task = $("chat-task-select");
+  const finding = $("chat-finding-select");
+  if (activeSessionId) drafts.set(activeSessionId, { text: input.value, task: task.value, finding: finding.value });
+  const draft = drafts.get(id);
+  const session = sessions.find((s) => s.session_id === id);
+  const request = ++historyRequest;
+  activeSessionId = id;
+  chatTurns = [];
+  historyLoading = !fresh && Boolean(id);
+  $("session-toggle").setAttribute("aria-expanded", "false");
+  if (fresh || activeView === "chat") switchView("chat");
+  input.value = draft?.text || "";
+  task.value = draft?.task ?? session?.task_id ?? "";
+  if (task.selectedIndex < 0) task.value = "";
+  syncFindingSelect();
+  if (draft?.finding && records.some((r) => r.finding_id === draft.finding)) finding.value = draft.finding;
+  renderSessions();
+  if (!historyLoading) {
+    renderChatMessages();
+    return;
+  }
+  const pending = pendingTurns.get(id);
+  if (pending) {
+    chatTurns = pending;
+    historyLoading = false;
+    renderChatMessages();
+    return;
+  }
+  empty($("chat-messages"), "正在读取对话…");
+  try {
+    const data = await api(`/api/chat/history?session_id=${encodeURIComponent(id)}`);
+    if (request !== historyRequest) return;
+    chatTurns = data.turns || [];
+    historyLoading = false;
+    renderChatMessages();
+  } catch (error) {
+    if (request !== historyRequest) return;
+    const retry = el("button", "重新加载对话", "btn");
+    retry.addEventListener("click", () => selectSession(id));
+    $("chat-messages").replaceChildren(el("p", error.message), retry);
+  }
+}
+
+$("new-session").addEventListener("click", () => editSession());
+$("session-toggle").addEventListener("click", (event) => {
+  const button = event.currentTarget;
+  button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") !== "true"));
+});
 
 function executeChatAction(btn, act) {
   const params = act.params || {};
@@ -979,12 +1111,13 @@ function executeChatAction(btn, act) {
 }
 
 async function trackJobInChat(container, job, taskId, params, origin, index) {
+  if (!sessions.some((session) => session.session_id === origin)) return;
   if (!job?.job_id) {
     notice("已提交，请到「任务与账本」核对作业状态。");
     return;
   }
 
-  const card = el("article", null, "chat-bubble assistant job-card");
+  const card = el("article", null, "chat-row job-card");
   timelines.set(job.job_id, { card, origin, taskId, index });
   const top = el("div", null, "card-top");
   const statusBadge = badge(job.status);
@@ -998,6 +1131,10 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
   bar.max = 100;
   bar.setAttribute("aria-label", "托管进度");
   const timeline = el("ol", null, "timeline");
+  const earlier = el("details", null, "earlier");
+  const older = el("ol", null, "timeline");
+  const heading = el("summary");
+  earlier.append(heading, older);
   const results = el("p", null, "chat-text");
   const details = technical(job);
   const stages = new Map();
@@ -1014,9 +1151,13 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
       const active = isActive(cur) && key === cur.stage;
       return `第 ${i + 1} 步：${active ? name : name.replace(/^正在|…$/g, "")}`;
     });
-    lines.push(...steps.slice(-4).map(stepText));
+    lines.push(...steps.map(stepText));
     if (!isActive(cur)) lines.push(stageText(cur));
-    timeline.replaceChildren(...lines.map((text) => el("li", text)));
+    const split = Math.max(0, lines.length - 3);
+    earlier.hidden = !split;
+    heading.textContent = `早期步骤（${split}）`;
+    older.replaceChildren(...lines.slice(0, split).map((text) => el("li", text)));
+    timeline.replaceChildren(...lines.slice(split).map((text) => el("li", text)));
     results.textContent = formatJobResultSummary(cur.result || cur.summary);
     details.querySelector("pre").textContent = JSON.stringify({ job: cur, steps }, null, 2);
   }
@@ -1041,15 +1182,15 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
   findingsBtn.addEventListener("click", () => switchView("findings"));
   actionsRow.append(cancelBtn, viewBtn, findingsBtn);
 
-  card.append(top, context, bar, msgNode, timeline, results, actionsRow, details);
+  card.append(top, context, bar, msgNode, earlier, timeline, results, actionsRow, details);
   paint(job);
-  if (origin === chatScope || taskId === chatScope) container.append(card);
+  if (origin === activeSessionId) container.append(card);
   container.scrollTop = container.scrollHeight;
   notice("已提交，可在对话中查看进度。");
 
   const jobPath = `/api/jobs/${encodeURIComponent(job.job_id)}`;
   const tracePath = `/api/tasks/${encodeURIComponent(taskId)}/agent-trace`;
-  while (true) {
+  while (timelines.has(job.job_id)) {
     const [state, trace] = await Promise.allSettled([api(jobPath), api(tracePath)]);
     if (trace.status === "fulfilled") {
       steps = (trace.value.steps || []).filter((s) => !job.created_at || s.ts >= job.created_at);
@@ -1078,7 +1219,7 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
 
 async function launchManagedMission(btn, params) {
   const container = $("chat-messages");
-  const origin = chatScope;
+  const origin = activeSessionId;
   const index = chatTurns.length;
   btn.disabled = true;
   notice("正在自动建项并提交后台托管作业…");
@@ -1093,7 +1234,7 @@ async function launchManagedMission(btn, params) {
 
 async function runManagedTrialFromChat(btn, params) {
   const container = $("chat-messages");
-  const origin = chatScope;
+  const origin = activeSessionId;
   const index = chatTurns.length;
   btn.disabled = true;
   notice("正在自检授权与网关并入队 Web/API 托管试跑…");
@@ -1112,7 +1253,7 @@ async function runManagedTrialFromChat(btn, params) {
 
 async function runAutonomousFromChat(btn, params) {
   const container = $("chat-messages");
-  const origin = chatScope;
+  const origin = activeSessionId;
   const index = chatTurns.length;
   btn.disabled = true;
   notice("正在提交自主分析作业…");
@@ -1129,37 +1270,106 @@ async function runAutonomousFromChat(btn, params) {
   }
 }
 
+function inlineText(parent, source) {
+  for (const part of source.split(/(`[^`]+`|\*\*[^*]+\*\*)/g)) {
+    if (part.length > 2 && part.startsWith("`") && part.endsWith("`")) {
+      parent.append(el("code", part.slice(1, -1)));
+    } else if (part.length > 4 && part.startsWith("**") && part.endsWith("**")) {
+      parent.append(el("strong", readable(part.slice(2, -2))));
+    } else {
+      parent.append(readable(part));
+    }
+  }
+}
+
+function replyDocument(text) {
+  const article = el("div", null, "reply-document");
+  const body = el("div", null, "reply-body");
+  let list = null;
+  let block = null;
+  let items = 0;
+  const lines = text.trim().split(/\r?\n/);
+  for (const line of lines) {
+    if (line.trim().startsWith("```")) {
+      list = null;
+      block = block ? null : el("pre");
+      if (block) body.append(block);
+      continue;
+    }
+    if (block) {
+      block.append(line + "\n");
+      items++;
+      continue;
+    }
+    const bullet = line.match(/^\s*([-*+]|\d+[.)、])\s+(.+)/);
+    if (bullet) {
+      const tag = /^\d/.test(bullet[1]) ? "ol" : "ul";
+      if (list?.localName !== tag) {
+        list = el(tag);
+        body.append(list);
+      }
+      const item = el("li");
+      inlineText(item, bullet[2]);
+      list.append(item);
+      items++;
+      continue;
+    }
+    list = null;
+    if (!line.trim()) continue;
+    const heading = line.match(/^#{1,6}\s+(.+)/);
+    const row = el(heading ? "h3" : "p");
+    inlineText(row, heading ? heading[1] : line);
+    body.append(row);
+  }
+  const toggle = el("button", "展开全文", "expand-reply");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.addEventListener("click", () => {
+    const open = article.classList.toggle("expanded");
+    toggle.textContent = open ? "收起全文" : "展开全文";
+    toggle.setAttribute("aria-expanded", String(open));
+    if (!open) article.scrollIntoView({ block: "nearest" });
+  });
+  article.classList.toggle("long", lines.length > 12 || items >= 7);
+  article.append(body, toggle);
+  return article;
+}
+
+function measureReplies() {
+  for (const doc of $("chat-messages").querySelectorAll(".reply-document")) {
+    const body = doc.firstElementChild;
+    const height = parseFloat(getComputedStyle(body).lineHeight);
+    doc.classList.toggle("wrapped", body.scrollHeight > 12 * height + 1);
+  }
+}
+
+new ResizeObserver(measureReplies).observe($("chat-messages"));
+
 function renderChatMessages() {
   const container = $("chat-messages");
   if (!container) return;
   container.replaceChildren();
   if (!chatTurns.length) {
-    const welcome = el("div", null, "chat-bubble assistant");
-    welcome.append(
-      el("div", "Jinni 研究副驾驶", "chat-role"),
-      el(
-        "p",
-        "今天想核对什么？\n选一个授权任务，告诉我你关心的页面或本地目录。我可以帮你梳理检查进度、解释证据，列出需要人工确认的事项。",
-        "chat-text"
-      )
-    );
+    const welcome = el("div", null, "chat-welcome");
+    welcome.append(el("h2", "新对话"), el("p", "选择任务或结论，查看进展、核对证据，或直接输入问题。"));
     container.append(welcome);
   }
+  sessionControls();
   function appendTimelines(index) {
     for (const item of timelines.values()) {
-      if (item.origin !== chatScope && item.taskId !== chatScope) continue;
+      if (item.origin !== activeSessionId) continue;
       if (index === Math.min(item.index, chatTurns.length)) container.append(item.card);
     }
   }
   appendTimelines(0);
   for (const [index, turn] of chatTurns.entries()) {
     if (turn.user_message) {
-      const u = el("div", null, "chat-bubble user");
+      const u = el("div", null, "chat-row user");
       u.append(el("div", "你", "chat-role"), el("p", turn.user_message, "chat-text"));
       container.append(u);
     }
     if (turn.reply) {
-      const a = el("div", null, "chat-bubble assistant");
+      const a = el("div", null, "chat-row assistant");
       if (turn.mode === "pending") a.classList.add("thinking");
       const modeTag = turn.mode === "pending" ? "正在整理思路" :
         turn.mode === "live"
@@ -1167,7 +1377,7 @@ function renderChatMessages() {
           : turn.mode === "offline_fallback"
             ? "离线降级"
             : "离线副驾驶";
-      a.append(el("div", `Jinni · ${modeTag}`, "chat-role"), el("p", readable(turn.reply), "chat-text"));
+      a.append(el("div", `Jinni · ${modeTag}`, "chat-role"), replyDocument(turn.reply));
       const actionsList = turn.suggested_actions || [];
       if (actionsList.length) {
         const bar = el("div", null, "chat-actions");
@@ -1183,6 +1393,7 @@ function renderChatMessages() {
     }
     appendTimelines(index + 1);
   }
+  measureReplies();
   container.scrollTop = container.scrollHeight;
 }
 
@@ -1191,36 +1402,43 @@ async function sendChatMessage(rawText) {
   const sendBtn = $("chat-send");
   const text = (rawText !== undefined ? rawText : input.value || "").trim();
   if (!text || sendBtn.disabled) return;
-  const request = ++historyRequest;
+  const id = activeSessionId;
   const tid = $("chat-task-select") ? $("chat-task-select").value || null : null;
   const fid = $("chat-finding-select") ? $("chat-finding-select").value || null : null;
 
   sendBtn.disabled = true;
   if (rawText === undefined) input.value = "";
   chatTurns.push({ user_message: text, reply: "正在思考，生成计划…", suggested_actions: [], mode: "pending" });
+  const turns = chatTurns;
+  pendingTurns.set(id, turns);
+  renderSessions();
   renderChatMessages();
   try {
     const res = await api(
       "/api/chat",
       "POST",
-      JSON.stringify({ message: text, task_id: tid, finding_id: fid })
+      JSON.stringify({ session_id: id, message: text, task_id: tid, finding_id: fid })
     );
-    if (request !== historyRequest) return;
-    chatTurns[chatTurns.length - 1] = {
+    if (res.session_id && res.session_id !== id) throw new Error("对话已切换，请重新加载记录。");
+    turns[turns.length - 1] = {
       user_message: text,
       reply: res.reply,
       suggested_actions: res.suggested_actions || [],
       mode: res.mode || "offline",
     };
-    renderChatMessages();
   } catch (e) {
-    if (request !== historyRequest) return;
-    if (!input.value && rawText === undefined) input.value = text;
-    chatTurns.pop();
-    renderChatMessages();
+    turns.pop();
+    if (rawText === undefined) {
+      if (id === activeSessionId && !input.value) input.value = text;
+      const draft = drafts.get(id);
+      if (id !== activeSessionId && draft && !draft.text) draft.text = text;
+    }
     notice(e.message, true);
   } finally {
-    sendBtn.disabled = false;
+    pendingTurns.delete(id);
+    if (id === activeSessionId) renderChatMessages();
+    renderSessions();
+    refreshSessions().catch((error) => notice(error.message, true));
   }
 }
 
@@ -1463,7 +1681,6 @@ if ($("chat-quick-chips")) {
 if ($("chat-task-select")) {
   $("chat-task-select").addEventListener("change", () => {
     syncFindingSelect();
-    loadChatHistory();
   });
 }
 
