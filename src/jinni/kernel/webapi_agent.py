@@ -43,6 +43,7 @@ from jinni.contracts.ledger import BudgetCharge, StepIntent, StepReceipt
 from jinni.contracts.llm import LLMRouterError, LLMTransientError
 from jinni.gateway.port import EgressPort
 from jinni.gateway.server import compute_http_request_digest
+from jinni.graph.ekg import EkgStore
 from jinni.graph.ptg import create_hypothesis
 from jinni.kernel.coverage import query_coverage, record_coverage_note
 from jinni.kernel.orchestrator import (
@@ -62,7 +63,17 @@ from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
 from jinni.llm.router import OpenAICompatibleProvider, ProviderRequest
 from jinni.packs.webapi.fingerprint import BaselineSample, build_host_baseline
+from jinni.packs.webapi.har import ScopeConfig
+from jinni.packs.webapi.js_extract import parse_js_text
+from jinni.packs.webapi.openapi import OpenApiError, parse_openapi_text
 from jinni.packs.webapi.principals import PrincipalsConfig
+from jinni.packs.webapi.site_recon import (
+    DEFAULT_RECON_PATHS,
+    extract_from_html,
+    extract_paths_from_robots,
+    extract_paths_from_sitemap,
+    paths_to_ekg_batch,
+)
 from jinni.report.render import CredentialLeakError, assert_no_credentials
 
 _ALLOWED_WEBAPI_ACTIONS: frozenset[str] = frozenset(
@@ -1063,6 +1074,156 @@ def _run_offline_strategy(toolbox: WebApiToolbox) -> None:
             proposed += 1
 
 
+def run_site_auto_recon(
+    db_path: Path | str,
+    *,
+    cas_dir: Path | str,
+    task_id: str,
+    target_host: str,
+    scope: ScopeConfig,
+    principals: PrincipalsConfig,
+    egress: EgressPort,
+    scheme: str = "https",
+    canaries: Sequence[str] = (),
+    max_requests: int = 12,
+    on_progress: Callable[[str, int, str], None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> dict[str, int]:
+    """建项后域内受控只读轻量发现：首页 / robots / sitemap / OpenAPI / JS 路由自动入图。"""
+    db = Path(db_path)
+    cas = Cas(cas_dir)
+    clock = SystemClock()
+    idgen = UlidIdGen(clock)
+    origin = f"{scheme}://{target_host}"
+    cap = max(1, min(16, int(max_requests)))
+    all_canaries = tuple(dict.fromkeys(s for s in canaries if s))
+
+    toolbox = WebApiToolbox(
+        db,
+        cas,
+        task_id=task_id,
+        egress=egress,
+        principals=principals,
+        scheme=scheme,
+        max_probes=cap,
+        max_verifications=0,
+        canaries=all_canaries,
+    )
+
+    requests_sent = 0
+    discovered_paths: list[str] = []
+    script_paths: list[str] = []
+    seen_scripts: set[str] = set()
+    batches = []
+    last_art_id: str | None = None
+
+    for idx, path in enumerate(DEFAULT_RECON_PATHS):
+        if requests_sent >= cap:
+            break
+        if check_cancelled is not None:
+            check_cancelled()
+        if on_progress is not None:
+            pct = 45 + int((idx / max(1, len(DEFAULT_RECON_PATHS))) * 15)
+            on_progress("auto_recon", pct, f"域内自动只读发现：{path}")
+
+        rcp, art_id, err = toolbox._execute_readonly_http(
+            method="GET",
+            url=f"{origin}{path}",
+            principal="anon",
+            slot=f"auto_recon_{idx}",
+        )
+        if err is not None or rcp is None:
+            continue
+        requests_sent += 1
+        if art_id:
+            last_art_id = art_id
+        if rcp.outcome is not Outcome.OK or rcp.status_code is None or rcp.status_code >= 400:
+            continue
+
+        body = _load_body_from_cas(cas, rcp)
+        if not body:
+            continue
+
+        head = body[:1000].lstrip()
+        if path in ("/openapi.json", "/swagger.json", "/v3/api-docs") or (
+            head.startswith("{") and ('"openapi"' in head or '"swagger"' in head)
+        ):
+            with contextlib.suppress(OpenApiError, ValueError):
+                oa = parse_openapi_text(
+                    body, trust=Trust.UNTRUSTED_EXTERNAL, default_host=target_host
+                )
+                if oa.batch.nodes:
+                    batches.append(oa.batch)
+            continue
+
+        if path == "/robots.txt":
+            discovered_paths.extend(extract_paths_from_robots(body))
+            continue
+
+        if path == "/sitemap.xml" or "<urlset" in head.lower():
+            discovered_paths.extend(extract_paths_from_sitemap(body, scope=scope))
+            continue
+
+        if "<" in head:
+            scripts, links = extract_from_html(body, origin=origin, scope=scope, max_scripts=4)
+            for sp in scripts:
+                if sp not in seen_scripts:
+                    seen_scripts.add(sp)
+                    script_paths.append(sp)
+            discovered_paths.extend(links)
+
+    scripts_scanned = 0
+    for sp in script_paths[:4]:
+        if requests_sent >= cap:
+            break
+        if check_cancelled is not None:
+            check_cancelled()
+        rcp, art_id, err = toolbox._execute_readonly_http(
+            method="GET",
+            url=f"{origin}{sp}",
+            principal="anon",
+            slot=f"auto_recon_js_{scripts_scanned}",
+        )
+        if err is not None or rcp is None:
+            continue
+        requests_sent += 1
+        scripts_scanned += 1
+        if art_id:
+            last_art_id = art_id
+        if rcp.outcome is not Outcome.OK or rcp.status_code is None or rcp.status_code >= 400:
+            continue
+        js_body = _load_body_from_cas(cas, rcp)
+        if js_body:
+            with contextlib.suppress(ValueError):
+                js_batch = parse_js_text(js_body, origin=origin, scope=scope)
+                if js_batch.nodes:
+                    batches.append(js_batch)
+
+    if discovered_paths:
+        with contextlib.suppress(ValueError):
+            path_batch = paths_to_ekg_batch(discovered_paths, host=target_host, scope=scope)
+            if path_batch.nodes:
+                batches.append(path_batch)
+
+    endpoints_discovered = 0
+    if batches:
+        seen_keys: set[str] = set()
+        with Writer(db) as writer:
+            store = EkgStore(writer, clock, idgen)
+            for b in batches:
+                store.ingest(task_id, "AUTO_RECON", b, source_artifact_id=last_art_id)
+                for node in b.nodes:
+                    if node.type == "Endpoint" and node.canonical_key not in seen_keys:
+                        seen_keys.add(node.canonical_key)
+                        endpoints_discovered += 1
+
+    return {
+        "requests_sent": requests_sent,
+        "endpoints_discovered": endpoints_discovered,
+        "scripts_scanned": scripts_scanned,
+    }
+
+
 def run_autonomous_webapi_agent(
     db_path: Path | str,
     *,
@@ -1072,6 +1233,7 @@ def run_autonomous_webapi_agent(
     runtime_config: RuntimeConfig | None = None,
     provider_override: Any = None,
     scheme: str = "https",
+    focus_hint: str = "",
     canaries: Sequence[str] = (),
     max_turns: int = 10,
     max_probes: int = 12,
@@ -1155,10 +1317,14 @@ def run_autonomous_webapi_agent(
         if runtime_config is not None and runtime_config.llm.worker.model
         else "jinni-webapi-strategist"
     )
+    clean_focus = str(focus_hint or "").strip()[:400]
+    if clean_focus:
+        assert_no_credentials(clean_focus, canaries=all_canaries)
     overview = {
         "task_id": task_id,
         "task_name": str(task_row["name"]),
         "egress_available": egress is not None,
+        "focus_hint": clean_focus,
         "principals": toolbox.list_principals(),
         "endpoints_preview": toolbox.list_endpoints(limit=15),
         "existing_findings": toolbox.list_findings(limit=10),
@@ -1168,12 +1334,13 @@ def run_autonomous_webapi_agent(
     assert_no_credentials(_WEBAPI_AGENT_SYSTEM_PROMPT, canaries=all_canaries)
     assert_no_credentials(overview_text, canaries=all_canaries)
 
+    focus_line = f"（重点关注：{clean_focus}）" if clean_focus else ""
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _WEBAPI_AGENT_SYSTEM_PROMPT},
         {
             "role": "user",
             "content": (
-                "请围绕以下已授权 Web/API 任务自主规划取证步骤与只读对比探测：\n"
+                f"请围绕以下已授权 Web/API 任务{focus_line}自主规划取证步骤与只读对比探测：\n"
                 f"{overview_text}"
             ),
         },

@@ -17,6 +17,7 @@ from jinni.kernel.supervisor import list_resumable_hypotheses
 from jinni.ledger.reader import read_all, read_one
 from jinni.llm.router import OpenAICompatibleProvider, ProviderRequest
 from jinni.packs.source_audit import extract_source_route_hints
+from jinni.packs.webapi.site_recon import normalize_target_url
 from jinni.report.render import CredentialLeakError, assert_no_credentials
 
 ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
@@ -53,14 +54,16 @@ _CHAT_SYSTEM_PROMPT = (
     '   - "create_task": params={"name": "<name>", "allowed_hosts": ["host1"]}\n'
     '   - "launch_mission": '
     'params={"mission_type": "source_audit"|"webapi_src"|"greybox_autonomous", '
-    '"task_name": "<name>", "target_host": "<host>", "source_dir": "<optional path>", '
+    '"task_name": "<name>", "target_host": "<host_or_url>", "scheme": "https"|"http", '
+    '"source_dir": "<optional path>", "focus_hint": "<用户重点关注模块或场景，可选>", '
     '"principals": ["user_a", "user_b"], "shared_tenancy": "NO"|"UNKNOWN"|"YES", '
     '"program_name": "<name>", "authorized_by": "local-operator", "max_rps": 3.0}\n'
     '   - "run_trial": params={"task_id": "<task_id>", "scheme": "https"|"http"}\n'
     '   - "run_autonomous": params={"task_id": "<task_id>", "scheme": "https"|"http"}\n'
-    "当用户提出一个授权目标域名或本地代码库并希望自动建项托管挖掘时，请生成清晰的"
-    "《立项与托管计划单》并附带一张 `launch_mission` 动作卡供用户点击确认"
-    "（不要声称已经开始发包）。\n"
+    "当用户提到授权目标网址（可直接附带 https://... 或域名）或本地代码库并希望测试、扫描或托管时，"
+    "优先直接对话收敛，不要让用户繁琐手动填表；请生成清晰的《一键托管计划单》并附带"
+    " `launch_mission` 动作卡（填入规范化 `target_host`、`scheme` 与 `focus_hint`）"
+    "供用户点击确认后自动建项、域内自动只读发现并托管执行（不要声称已经开始发包）。\n"
     "请严格输出单个 JSON 对象（不要加多余前缀）：\n"
     '{"reply": "<简体中文回复，支持清晰分点>", '
     '"suggested_actions": [{"type": "...", "label": "<按钮中文名>", "params": {...}}]}'
@@ -318,21 +321,22 @@ def sanitize_actions(
         elif atype == "launch_mission":
             mtype = str(raw_params.get("mission_type") or "").strip()
             tname = str(raw_params.get("task_name") or "").strip()[:120]
-            thost = str(raw_params.get("target_host") or "").strip().lower()[:120]
-            if (
-                mtype not in ("source_audit", "webapi_src", "greybox_autonomous")
-                or not tname
-                or not thost
-                or "://" in thost
-                or any(c.isspace() for c in thost)
-            ):
+            raw_target = str(raw_params.get("target_host") or "").strip()
+            if mtype not in ("source_audit", "webapi_src", "greybox_autonomous") or not tname:
                 continue
+            try:
+                norm_scheme, thost, _ = normalize_target_url(raw_target)
+            except ValueError:
+                continue
+            explicit_scheme = str(raw_params.get("scheme") or "").strip().lower()
+            scheme = explicit_scheme if explicit_scheme in ("https", "http") else norm_scheme
             raw_src = raw_params.get("source_dir")
             sdir = (
                 str(raw_src).strip()[:300]
                 if isinstance(raw_src, str) and raw_src.strip()
                 else ""
             )
+            focus_hint = str(raw_params.get("focus_hint") or "").strip()[:400]
             raw_prin = raw_params.get("principals")
             if isinstance(raw_prin, list) and raw_prin:
                 prins = [
@@ -363,7 +367,9 @@ def sanitize_actions(
                     "mission_type": mtype,
                     "task_name": tname,
                     "target_host": thost,
+                    "scheme": scheme,
                     "source_dir": sdir,
+                    "focus_hint": focus_hint,
                     "principals": prins,
                     "shared_tenancy": shared,
                     "program_name": prog,
@@ -387,6 +393,7 @@ def sanitize_actions(
 
 _WIN_PATH_RE = re.compile(r"([A-Za-z]:[/\\][^\s,，。；;\"']+)")
 _REL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+)")
+_FULL_URL_RE = re.compile(r"(https?://[^\s,，。；;\"'<>()]+)", re.IGNORECASE)
 _HOST_TOKEN_RE = re.compile(
     r"(?:https?://)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})+(?::\d{1,5})?)",
     re.IGNORECASE,
@@ -398,7 +405,23 @@ def _detect_mission_intent(message: str) -> dict[str, Any] | None:
     ql = q.lower()
     if not any(
         kw in ql
-        for kw in ("建项", "立项", "建立", "托管", "审计", "挖掘", "开挖", "帮我测", "扫描")
+        for kw in (
+            "建项",
+            "立项",
+            "建立",
+            "托管",
+            "审计",
+            "挖掘",
+            "开挖",
+            "帮我测",
+            "测测",
+            "测一下",
+            "测试",
+            "扫描",
+            "帮我看看",
+            "检查一下",
+            "分析一下",
+        )
     ):
         return None
 
@@ -413,18 +436,43 @@ def _detect_mission_intent(message: str) -> dict[str, Any] | None:
             break
 
     target_host = ""
-    for m in _HOST_TOKEN_RE.finditer(q):
-        cand_host = m.group(1).lower()
-        if cand_host.endswith((".py", ".js", ".ts", ".json", ".har", ".yaml", ".yml", ".toml")):
+    scheme = ""
+    for m_url in _FULL_URL_RE.finditer(q):
+        try:
+            s_url, h_url, _ = normalize_target_url(m_url.group(1))
+        except ValueError:
             continue
-        target_host = cand_host
+        scheme = s_url
+        target_host = h_url
         break
+
+    if not target_host:
+        for m in _HOST_TOKEN_RE.finditer(q):
+            cand_host = m.group(1).lower()
+            if cand_host.endswith(
+                (".py", ".js", ".ts", ".json", ".har", ".yaml", ".yml", ".toml")
+            ):
+                continue
+            try:
+                s_host, h_host, _ = normalize_target_url(cand_host)
+            except ValueError:
+                continue
+            scheme = s_host
+            target_host = h_host
+            break
 
     if not source_dir and not target_host:
         return None
 
-    mission_type = "source_audit" if source_dir else "webapi_src"
+    if source_dir and target_host and scheme:
+        mission_type = "greybox_autonomous"
+    elif source_dir:
+        mission_type = "source_audit"
+    else:
+        mission_type = "webapi_src"
+
     if not target_host:
+        scheme = "http"
         target_host = "127.0.0.1"
     base_label = (Path(source_dir).name if source_dir else target_host).lower()
     slug = re.sub(r"[^a-z0-9-]+", "-", base_label).strip("-")
@@ -438,11 +486,14 @@ def _detect_mission_intent(message: str) -> dict[str, Any] | None:
             route_count = len(hints)
             missing_auth = sum(1 for h in hints if h.missing_auth_hint)
 
+    focus_hint = re.sub(r"\s+", " ", q).strip()[:240]
     return {
         "mission_type": mission_type,
         "task_name": task_name,
         "target_host": target_host,
+        "scheme": scheme,
         "source_dir": source_dir,
+        "focus_hint": focus_hint,
         "route_count": route_count,
         "missing_auth": missing_auth,
     }
@@ -462,9 +513,9 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
     if mission is not None:
         mtype = mission["mission_type"]
         lines = [
-            "已为你生成**《立项与托管计划单》**（点击下方按钮授权后将自动建项并入后台托管）：",
+            "已为你生成**《立项与托管计划单》**（点击下方按钮授权后将自动建项并开始只读发现与后台托管）：",
             f"- 作业模式：`{mtype}` · 任务名称：`{mission['task_name']}`",
-            f"- 授权 Scope：`{mission['target_host']}`"
+            f"- 授权 Scope：`{mission['scheme']}://{mission['target_host']}`"
             " · 测试主体：`user_a, user_b`（`shared_tenancy=NO`）",
         ]
         if mission["source_dir"]:
@@ -473,7 +524,11 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
                 f"（发现 **{mission['route_count']}** 条路由线索，"
                 f"其中 **{mission['missing_auth']}** 条疑似缺少鉴权）"
             )
-        lines.append("- 安全边界：按白名单 `max_rps=3.0` 限流，写操作强制挂起待人工审批。")
+        if mtype in ("webapi_src", "greybox_autonomous"):
+            lines.append(
+                "- 自动资产发现：建项后将先对首页/robots/OpenAPI/JS 自动做域内只读发现。"
+            )
+        lines.append("- 安全边界：严格限速 `max_rps=3.0`，所有写操作强制挂起待人工审批。")
         return {
             "reply": "\n".join(lines),
             "suggested_actions": [
@@ -484,7 +539,9 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
                         "mission_type": mtype,
                         "task_name": mission["task_name"],
                         "target_host": mission["target_host"],
+                        "scheme": mission["scheme"],
                         "source_dir": mission["source_dir"],
+                        "focus_hint": mission["focus_hint"],
                         "principals": ["user_a", "user_b"],
                         "shared_tenancy": "NO",
                         "program_name": mission["task_name"],

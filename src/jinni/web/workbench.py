@@ -34,7 +34,7 @@ from jinni.kernel.resolution import UNRESOLVED_INTENT, resolve_finding
 from jinni.kernel.source_worker import run_source_audit_mission
 from jinni.kernel.supervisor import list_resumable_hypotheses
 from jinni.kernel.trial import run_authorized_trial
-from jinni.kernel.webapi_agent import run_autonomous_webapi_agent
+from jinni.kernel.webapi_agent import run_autonomous_webapi_agent, run_site_auto_recon
 from jinni.ledger import budget
 from jinni.ledger.budget import BudgetLevel
 from jinni.ledger.cas import Cas
@@ -54,6 +54,7 @@ from jinni.packs.webapi.js_extract import parse_js_file
 from jinni.packs.webapi.openapi import parse_openapi_text
 from jinni.packs.webapi.principals import PrincipalEntry, PrincipalsConfig
 from jinni.packs.webapi.recon import parse_recon_file
+from jinni.packs.webapi.site_recon import normalize_target_url
 from jinni.report.render import (
     CredentialLeakError,
     assert_no_credentials,
@@ -1132,11 +1133,10 @@ def create_app(
                     "mission_type must be source_audit, webapi_src, or greybox_autonomous"
                 )
             task_name = str(body.get("task_name") or "").strip()[:120]
-            target_host = str(body.get("target_host") or "").strip().lower()[:120]
-            if not task_name or not target_host or "://" in target_host:
+            raw_target = str(body.get("target_host") or "").strip()
+            if not task_name:
                 raise ValueError("valid task_name and target_host are required")
-            if any(c.isspace() for c in target_host):
-                raise ValueError("target_host must not contain whitespace")
+            norm_scheme, target_host, _ = normalize_target_url(raw_target)
             raw_source = body.get("source_dir")
             source_dir = (
                 str(raw_source).strip()[:300]
@@ -1164,15 +1164,20 @@ def create_app(
             max_rps = float(body.get("max_rps", 3.0))
             if not 0.1 <= max_rps <= 5.0:
                 raise ValueError("max_rps must be in [0.1, 5.0]")
-            hostname = target_host.rsplit(":", 1)[0] if ":" in target_host else target_host
-            default_scheme = "http" if hostname in ("127.0.0.1", "::1", "localhost") else "https"
-            mission_scheme = str(body.get("scheme") or default_scheme).strip().lower()
+            hostname = (
+                target_host.rsplit(":", 1)[0]
+                if ":" in target_host and not target_host.endswith("]")
+                else target_host
+            ).strip("[]")
+            mission_scheme = str(body.get("scheme") or norm_scheme).strip().lower()
             if mission_scheme not in ("https", "http"):
                 raise ValueError("scheme must be https or http")
+            focus_hint = str(body.get("focus_hint") or "").strip()[:400]
+            auto_recon = bool(body.get("auto_recon", True))
             scan(body)
 
             allowed_ports: tuple[int, ...] = ()
-            if ":" in target_host:
+            if ":" in target_host and not target_host.endswith("]"):
                 allowed_ports = (int(target_host.rsplit(":", 1)[1]),)
             scope = ScopeConfig(allowed_hosts=(hostname,), allowed_ports=allowed_ports)
             principals_cfg = PrincipalsConfig(
@@ -1195,7 +1200,10 @@ def create_app(
                 max_http_requests=200,
             )
             cfg_json = json.dumps(
-                {"principals": principals_cfg.model_dump(mode="json")},
+                {
+                    "principals": principals_cfg.model_dump(mode="json"),
+                    "focus_hint": focus_hint,
+                },
                 ensure_ascii=False,
             )
             routes_extracted = 0
@@ -1303,10 +1311,31 @@ def create_app(
                     )
                     eval_passed = rep.thresholds_passed
 
-                webapi_res: dict[str, Any] = {}
                 has_gw = egress_override is not None or (
                     runtime_config is not None and bool(runtime_config.gateway_url)
                 )
+                recon_res: dict[str, int] = {
+                    "requests_sent": 0,
+                    "endpoints_discovered": 0,
+                    "scripts_scanned": 0,
+                }
+                if (
+                    auto_recon
+                    and has_gw
+                    and mission_type in ("webapi_src", "greybox_autonomous")
+                ):
+                    handle.update("auto_recon", 45, "启动域内受控只读自动资产发现")
+                    recon_res = _execute_site_auto_recon(
+                        tid,
+                        target_host=target_host,
+                        scheme=mission_scheme,
+                        scope=scope,
+                        principals=principals_cfg,
+                        handle=handle,
+                    )
+                    l0 = index_l0.build(db, tid)
+
+                webapi_res: dict[str, Any] = {}
                 run_webapi_chain = mission_type == "greybox_autonomous" or (
                     mission_type == "webapi_src" and has_gw
                 )
@@ -1319,6 +1348,7 @@ def create_app(
                         max_probes=10,
                         can_probe=has_gw,
                         handle=handle,
+                        focus_hint=focus_hint,
                     )
 
                 handle.check_cancelled()
@@ -1340,6 +1370,8 @@ def create_app(
                     "task_id": tid,
                     "mission_type": mission_type,
                     "endpoints_indexed": len(l0.routes),
+                    "recon_endpoints_discovered": recon_res["endpoints_discovered"],
+                    "recon_requests_sent": recon_res["requests_sent"],
                     "routes_extracted": routes_extracted,
                     "missing_auth_hints": missing_auth_hints,
                     "files_indexed": audit_summary["files_indexed"],
@@ -1595,6 +1627,61 @@ def create_app(
             }
         )
 
+    def _task_focus_hint(task_id: str) -> str:
+        row = read_one(db, "SELECT config_json FROM tasks WHERE task_id=?", (task_id,))
+        if row is None:
+            return ""
+        try:
+            cfg_obj = json.loads(str(row["config_json"] or "{}"))
+            if isinstance(cfg_obj, dict):
+                return str(cfg_obj.get("focus_hint") or "").strip()[:400]
+        except ValueError:
+            return ""
+        return ""
+
+    def _execute_site_auto_recon(
+        task_id: str,
+        *,
+        target_host: str,
+        scheme: str,
+        scope: ScopeConfig,
+        principals: PrincipalsConfig,
+        handle: JobHandle,
+    ) -> dict[str, int]:
+        if egress_override is not None:
+            return run_site_auto_recon(
+                db,
+                cas_dir=root / "blobs",
+                task_id=task_id,
+                target_host=target_host,
+                scope=scope,
+                principals=principals,
+                egress=egress_override,
+                scheme=scheme,
+                canaries=all_canaries(),
+                on_progress=handle.update,
+                check_cancelled=handle.check_cancelled,
+            )
+        if runtime_config is not None:
+            from jinni.kernel.runtime import build_runtime
+
+            with build_runtime(runtime_config) as rt:
+                rt.bind_task(task_id)
+                return run_site_auto_recon(
+                    db,
+                    cas_dir=root / "blobs",
+                    task_id=task_id,
+                    target_host=target_host,
+                    scope=scope,
+                    principals=principals,
+                    egress=rt.egress,
+                    scheme=scheme,
+                    canaries=all_canaries(),
+                    on_progress=handle.update,
+                    check_cancelled=handle.check_cancelled,
+                )
+        return {"requests_sent": 0, "endpoints_discovered": 0, "scripts_scanned": 0}
+
     def _execute_webapi_autonomous(
         task_id: str,
         *,
@@ -1603,7 +1690,9 @@ def create_app(
         max_probes: int,
         can_probe: bool,
         handle: JobHandle,
+        focus_hint: str = "",
     ) -> dict[str, Any]:
+        eff_focus = focus_hint or _task_focus_hint(task_id)
         if egress_override is not None:
             return run_autonomous_webapi_agent(
                 db,
@@ -1613,6 +1702,7 @@ def create_app(
                 runtime_config=runtime_config,
                 provider_override=audit_provider,
                 scheme=scheme,
+                focus_hint=eff_focus,
                 canaries=all_canaries(),
                 max_turns=max_turns,
                 max_probes=max_probes,
@@ -1632,6 +1722,7 @@ def create_app(
                     runtime_config=runtime_config,
                     provider_override=audit_provider,
                     scheme=scheme,
+                    focus_hint=eff_focus,
                     canaries=all_canaries(),
                     max_turns=max_turns,
                     max_probes=max_probes,
@@ -1646,6 +1737,7 @@ def create_app(
             runtime_config=runtime_config,
             provider_override=audit_provider,
             scheme=scheme,
+            focus_hint=eff_focus,
             canaries=all_canaries(),
             max_turns=max_turns,
             max_probes=0,
