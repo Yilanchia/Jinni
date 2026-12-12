@@ -65,6 +65,10 @@ from jinni.ledger.writer import Writer
 from jinni.llm.router import OpenAICompatibleProvider, ProviderRequest
 from jinni.packs.webapi.fingerprint import BaselineSample, build_host_baseline
 from jinni.packs.webapi.har import ScopeConfig
+from jinni.packs.webapi.id_harvest import (
+    extract_resource_ids_from_json,
+    generate_neighbor_ids,
+)
 from jinni.packs.webapi.js_extract import parse_js_text
 from jinni.packs.webapi.openapi import OpenApiError, parse_openapi_text
 from jinni.packs.webapi.passive_checks import (
@@ -94,6 +98,7 @@ _ALLOWED_WEBAPI_ACTIONS: frozenset[str] = frozenset(
         "probe_readonly",
         "probe_url",
         "run_security_checks",
+        "list_harvested_ids",
         "propose_hypothesis",
         "verify_hypothesis",
         "record_coverage",
@@ -155,19 +160,24 @@ _WEBAPI_AGENT_SYSTEM_PROMPT = (
     '"target_path": "<可选基准路径，默认 />", "principal": "<主体名，默认 anon>"}\n'
     "（专项只读实证器：自动检测 Origin 凭据反射跨域、外部 3xx 重定向、"
     "GraphQL 内省 / OpenAPI / Actuator / .git/.env 配置暴露，并经 Soft-404 基线过滤误报）\n"
-    '8. "propose_hypothesis": {"endpoint_node_id": "<node_id>", '
+    '8. "list_harvested_ids": {"principal": "<可选主体过滤>"}\n'
+    "（Harvest-then-Diff：查看探测列表/个人接口时自动收割到的真实归属 ID 及 ±1 邻近枚举样本）\n"
+    '9. "propose_hypothesis": {"endpoint_node_id": "<node_id>", '
     '"vuln_class": "BOLA"|"BFLA"|"UNAUTH", "title": "<简洁中文标题>", '
     '"rationale": "<结合探针或灰盒线索的依据>", "risk": "READ_ONLY"|"STATE_MUTATING", '
-    '"sample_id": "<可选>", "sensitive_fields": ["/tax_id"], "write_payload_hint": {}}\n'
-    '9. "verify_hypothesis": {"hypothesis_id": "<hyp_id>"} '
+    '"sample_id": "<可选；留空则自动绑定收割样本>", "sensitive_fields": ["/tax_id"], '
+    '"write_payload_hint": {}}\n'
+    '10. "verify_hypothesis": {"hypothesis_id": "<hyp_id>"} '
     "（调度独立 Verifier 执行四点差分回放实证并返回真实 Verdict；"
     "STATE_MUTATING 写端点将被保守拒绝发包并转 INDETERMINATE）\n"
-    '10. "record_coverage": {"asset_key": "<端点 canonical_key>", "tried": "<尝试摘要>", '
+    '11. "record_coverage": {"asset_key": "<端点 canonical_key>", "tried": "<尝试摘要>", '
     '"result": "observed"|"lead"|"verified"|"none"|"skip"|"blocked"|"error", '
     '"evidence_ref": "<可选>", "note": "<可选>"}\n'
-    '11. "get_coverage": {"asset_filter": "<可选过滤>", "limit": 30}\n'
-    '12. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
+    '12. "get_coverage": {"asset_filter": "<可选过滤>", "limit": 30}\n'
+    '13. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
     "自主深度思考与止损纪律：\n"
+    "- Harvest-then-Diff 实战策略：当存在多主体角色时，先用 owner_principal（如 user_a）"
+    "探测列表或个人中心接口自动收割真实 sample_id，再用跨主体与 verify_hypothesis 实证 BOLA。\n"
     "- 放开多路径推理：结合重点方向、CORS/WWW-Authenticate/CSP 安全头、响应报错与 "
     "discovered_hints 关联线索做跨接口推理；支持单轮用 actions 并行对比多主体或并行探测多线索。\n"
     "- 绝不可直接宣称 CONFIRMED；漏洞实证必须留给 verify_hypothesis 或人工写操作审批。\n"
@@ -301,6 +311,7 @@ class WebApiToolbox:
             {"anon", *(p.principal for p in principals.principals)}
         )
         self._scope = self._load_task_scope()
+        self._harvested_ids: dict[str, list[dict[str, Any]]] = {}
 
     def _load_task_scope(self) -> ScopeConfig:
         row = read_one(self._db, "SELECT scope_json FROM tasks WHERE task_id=?", (self._task_id,))
@@ -572,6 +583,33 @@ class WebApiToolbox:
             if k.lower() in _SAFE_RESPONSE_HEADERS
         }
         discovered_hints = self._extract_inline_hints(body_text)
+        newly_harvested: list[dict[str, Any]] = []
+        if (
+            exec_rcp.outcome is Outcome.OK
+            and exec_rcp.status_code is not None
+            and 200 <= exec_rcp.status_code < 300
+            and body_text
+        ):
+            src_p = str(extra.get("probed_path") or asset_key)
+            raw_items = extract_resource_ids_from_json(
+                body_text, principal=principal, source_path=src_p, max_ids=15
+            )
+            if raw_items:
+                bucket = self._harvested_ids.setdefault(principal, [])
+                existing = {
+                    (str(x["field_name"]).lower(), str(x["resource_id"])) for x in bucket
+                }
+                for item in raw_items:
+                    dumped = item.model_dump(mode="json")
+                    self._scan(dumped)
+                    dedup_key = (item.field_name.lower(), item.resource_id)
+                    if dedup_key not in existing:
+                        existing.add(dedup_key)
+                        bucket.append(dumped)
+                        newly_harvested.append(dumped)
+                        if len(bucket) > 40:
+                            del bucket[: len(bucket) - 40]
+
         obs: dict[str, Any] = {
             **extra,
             "principal": principal,
@@ -584,6 +622,7 @@ class WebApiToolbox:
             "headers": safe_headers,
             "json_keys": json_keys,
             "discovered_hints": discovered_hints,
+            "harvested_ids": newly_harvested[:6],
             "body_preview": body_text[:3200],
         }
         self._scan(obs)
@@ -1006,6 +1045,52 @@ class WebApiToolbox:
             )
         return out
 
+    def list_harvested_ids(self, *, principal: str = "") -> dict[str, Any]:
+        """列出探测过程中自动收割的真实归属样本 ID 及邻近 ±1 枚举候选。"""
+        needle = str(principal or "").strip().lower()
+        items: list[dict[str, Any]] = []
+        for prin, entries in self._harvested_ids.items():
+            if needle and prin != needle:
+                continue
+            for entry in entries:
+                items.append(
+                    {
+                        **entry,
+                        "neighbor_ids": generate_neighbor_ids(str(entry["resource_id"])),
+                    }
+                )
+        self._scan(items)
+        return {"total": len(items), "items": items}
+
+    def _pick_harvested_sample(
+        self, owner_principal: str, path_template: str
+    ) -> dict[str, Any] | None:
+        entries = self._harvested_ids.get(owner_principal) or []
+        if not entries:
+            return None
+        tokens: set[str] = set()
+        for raw_seg in path_template.lower().split("/"):
+            seg = raw_seg.strip()
+            if not seg or seg.startswith("{"):
+                continue
+            tokens.add(seg)
+            if seg.endswith("s") and len(seg) > 2:
+                tokens.add(seg[:-1])
+
+        best: dict[str, Any] | None = None
+        best_score = -1
+        for entry in reversed(entries):
+            fname = str(entry.get("field_name") or "").lower()
+            score = 0
+            if any(tok in fname for tok in tokens):
+                score += 10
+            if entry.get("sensitive_pointers"):
+                score += 2
+            if score > best_score:
+                best_score = score
+                best = entry
+        return best
+
     def propose_hypothesis(
         self,
         *,
@@ -1057,13 +1142,22 @@ class WebApiToolbox:
             (self._task_id, nid),
         )
         picked = _pick_id_param(param_rows)
+        harvested_hit = None
         if picked is not None:
             id_loc, picked_sample = picked
             id_param_dict = {"where": id_loc.where, "name": id_loc.name}
-            resolved_sample = str(sample_id or picked_sample or "1")
+            explicit_or_picked = str(sample_id or picked_sample or "")
         else:
             id_param_dict = {"where": "path" if "{id" in path_t else "query", "name": "id"}
-            resolved_sample = str(sample_id or "1")
+            explicit_or_picked = str(sample_id or "")
+
+        if not explicit_or_picked:
+            harvested_hit = self._pick_harvested_sample(owner_p, path_t)
+        resolved_sample = (
+            explicit_or_picked
+            or (str(harvested_hit["resource_id"]) if harvested_hit is not None else "")
+            or "1"
+        )
 
         merged_sf: list[str] = [
             str(ptr) for ptr in (attrs.get("response_field_pointers") or []) if ptr
@@ -1078,6 +1172,10 @@ class WebApiToolbox:
                     clean_ptr = "/" + clean_ptr.lstrip(".")
                 if clean_ptr not in merged_sf:
                     merged_sf.append(clean_ptr)
+        elif not merged_sf and harvested_hit is not None:
+            for ptr in harvested_hit.get("sensitive_pointers") or ():
+                if isinstance(ptr, str) and ptr and ptr not in merged_sf:
+                    merged_sf.append(ptr)
 
         hid = self._idgen.new_id("hyp")
         now = self._clock.now_ms()
@@ -1450,6 +1548,8 @@ class WebApiToolbox:
                     principal=str(args.get("principal") or "anon"),
                     host=str(args.get("host") or ""),
                 )
+            if action == "list_harvested_ids":
+                return self.list_harvested_ids(principal=str(args.get("principal") or ""))
             if action == "propose_hypothesis":
                 raw_hint = args.get("write_payload_hint")
                 raw_sf = args.get("sensitive_fields")
@@ -1977,8 +2077,8 @@ def run_autonomous_webapi_agent(
                     "content": (
                         "未知 action/actions；仅可使用 list_endpoints / inspect_endpoint / "
                         "list_findings / list_principals / probe_readonly / probe_url / "
-                        "run_security_checks / propose_hypothesis / verify_hypothesis / "
-                        "record_coverage / get_coverage / finish。"
+                        "run_security_checks / list_harvested_ids / propose_hypothesis / "
+                        "verify_hypothesis / record_coverage / get_coverage / finish。"
                     ),
                 }
             )

@@ -42,6 +42,7 @@ _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
+_PREFIXED_SEG_RE = re.compile(r"^[a-z]{2,8}_(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{3,40}$")
 
 
 def normalize_target_url(raw: str) -> tuple[str, str, int | None]:
@@ -212,7 +213,7 @@ def _normalize_discovered_path(path: str) -> str | None:
     segs = clean.split("/")
     for i in range(1, len(segs)):
         seg = segs[i]
-        if seg and (seg.isdigit() or _UUID_RE.fullmatch(seg)):
+        if seg and (seg.isdigit() or _UUID_RE.fullmatch(seg) or _PREFIXED_SEG_RE.fullmatch(seg)):
             segs[i] = "{id}"
     return "/".join(segs)[:256]
 
