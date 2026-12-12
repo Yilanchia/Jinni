@@ -10,39 +10,42 @@
 <body>
   <aside class="sidebar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">J</span>
-      <span class="brand-name">jinni</span>
+      <svg class="brand-symbol" viewBox="0 0 32 32" aria-hidden="true"><path d="M2 9 16 2l14 7-6 3-8-4-8 4zm0 9 6-3 8 4 14-7v7l-14 7zm8 6 6 3 14-7v4l-14 7z" fill="currentColor"/></svg>
+      <span class="brand-name">Jinni</span>
       <span class="brand-ver">本地工作台</span>
     </div>
     <button id="new-session" class="btn primary" type="button">+ 新建对话</button>
     <nav aria-label="工作台视图">
       <button data-view="chat" class="active">
-        <span>智能体对话</span>
+        <span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3V6a2 2 0 0 1 1-2ZM8 9h9M8 13h6"/></svg>智能体对话</span>
       </button>
       <button data-view="wizard">
-        <span>SRC 引导向导</span>
+        <span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 .01 0ZM16 8l-2 6-6 2 2-6Z"/></svg>SRC 引导向导</span>
       </button>
       <button data-view="overview">
-        <span>任务与账本</span>
+        <span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM4 10h16M10 10v9"/></svg>任务与账本</span>
         <span class="nav-count" id="count-overview">0</span>
       </button>
       <button data-view="findings">
-        <span>结论与溯源</span>
+        <span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3a7 7 0 1 0 .01 0ZM15 15l6 6M7 10h6M10 7v6"/></svg>结论与溯源</span>
         <span class="nav-count" id="count-findings">0</span>
       </button>
       <button data-view="inbox">
-        <span>待人工裁决</span>
+        <span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13l3-8h12l3 8v6H3zM3 13h5l2 3h4l2-3h5"/></svg>待人工裁决</span>
         <span class="nav-count" id="count-inbox">0</span>
       </button>
       <button data-view="evaluation">
-        <span>靶场与评测</span>
+        <span><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6M10 3v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M8 14h8"/></svg>靶场与评测</span>
         <span class="nav-count" id="count-evaluation">—</span>
       </button>
     </nav>
     <section id="session-panel" aria-label="历史对话">
-      <button id="session-toggle" type="button" aria-controls="session-list" aria-expanded="false">历史对话</button>
+      <button id="session-toggle" type="button" aria-controls="session-browser" aria-expanded="false">历史对话</button>
       <h2>历史对话</h2>
-      <div id="session-list" aria-label="对话列表"></div>
+      <div id="session-browser">
+        <label class="session-search"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3a7 7 0 1 0 .01 0ZM15 15l6 6"/></svg><input id="session-search" type="search" placeholder="搜索对话" aria-label="搜索对话标题或摘要"></label>
+        <div id="session-list" aria-label="对话列表"></div>
+      </div>
     </section>
     <div class="sidebar-foot">
       <span class="status-dot" id="runtime-dot" aria-hidden="true"></span>
@@ -127,6 +130,11 @@
           <h2>按任务处理</h2>
           <span id="review-summary" class="mono-meta"></span>
         </div>
+        <div class="review-tools">
+          <input id="review-search" class="search-input" type="search" placeholder="搜索任务、授权域名或结论…" aria-label="筛选待审任务">
+          <button type="button" id="review-toggle" class="btn">全部展开</button>
+        </div>
+        <p id="review-empty" class="empty" hidden>没有匹配项。请换个关键词，或清空搜索查看全部任务。</p>
         <div id="inbox-items" class="inbox-list"></div>
       </section>
 
@@ -151,8 +159,52 @@
 
       <section id="chat" class="view">
         <div class="chat-shell">
-          <div id="chat-messages" class="chat-messages" role="log" aria-live="polite" aria-label="对话内容"></div>
+          <div id="chat-messages" class="chat-messages" role="log" aria-live="polite" aria-label="对话内容">
+            <div class="chat-welcome">
+              <div class="welcome-lead">
+                <svg class="ridge" aria-hidden="true" viewBox="0 0 440 200" preserveAspectRatio="xMaxYMid meet">
+                  <defs><path id="ridge" d="M-18 124C45 120 58 32 120 65S183 198 243 89 309 3 353 46 402 100 460 18"/></defs>
+                  <use href="#ridge" transform="translate(0 0) rotate(0 210 100)" opacity="0.86"/>
+                  <use href="#ridge" transform="translate(3 3) rotate(-0.82 210 100)" opacity="0.84"/>
+                  <use href="#ridge" transform="translate(6 6) rotate(-1.64 210 100)" opacity="0.81"/>
+                  <use href="#ridge" transform="translate(9 9) rotate(-2.46 210 100)" opacity="0.79"/>
+                  <use href="#ridge" transform="translate(12 12) rotate(-3.28 210 100)" opacity="0.76"/>
+                  <use href="#ridge" transform="translate(15 15) rotate(-4.1 210 100)" opacity="0.74"/>
+                  <use href="#ridge" transform="translate(18 18) rotate(-4.92 210 100)" opacity="0.72"/>
+                  <use href="#ridge" transform="translate(21 21) rotate(-5.739999999999999 210 100)" opacity="0.69"/>
+                  <use href="#ridge" transform="translate(24 24) rotate(-6.56 210 100)" opacity="0.67"/>
+                  <use href="#ridge" transform="translate(27 27) rotate(-7.38 210 100)" opacity="0.64"/>
+                  <use href="#ridge" transform="translate(30 30) rotate(-8.2 210 100)" opacity="0.62"/>
+                  <use href="#ridge" transform="translate(33 33) rotate(-9.02 210 100)" opacity="0.60"/>
+                  <use href="#ridge" transform="translate(36 36) rotate(-9.84 210 100)" opacity="0.57"/>
+                  <use href="#ridge" transform="translate(39 39) rotate(-10.66 210 100)" opacity="0.55"/>
+                  <use href="#ridge" transform="translate(42 42) rotate(-11.479999999999999 210 100)" opacity="0.52"/>
+                  <use href="#ridge" transform="translate(45 45) rotate(-12.299999999999999 210 100)" opacity="0.50"/>
+                  <use href="#ridge" transform="translate(48 48) rotate(-13.12 210 100)" opacity="0.48"/>
+                  <use href="#ridge" transform="translate(51 51) rotate(-13.94 210 100)" opacity="0.45"/>
+                  <use href="#ridge" transform="translate(54 54) rotate(-14.76 210 100)" opacity="0.43"/>
+                  <use href="#ridge" transform="translate(57 57) rotate(-15.579999999999998 210 100)" opacity="0.40"/>
+                  <use href="#ridge" transform="translate(60 60) rotate(-16.4 210 100)" opacity="0.38"/>
+                  <use href="#ridge" transform="translate(63 63) rotate(-17.22 210 100)" opacity="0.36"/>
+                  <use href="#ridge" transform="translate(66 66) rotate(-18.04 210 100)" opacity="0.33"/>
+                  <use href="#ridge" transform="translate(69 69) rotate(-18.86 210 100)" opacity="0.31"/>
+                </svg>
+                <div class="welcome-copy">
+                  <div id="welcome-date"></div>
+                  <h2>今天从哪里开始？</h2>
+                  <p id="welcome-note">直接输入问题，或先选择一项工作。</p>
+                </div>
+              </div>
+              <div class="work-links">
+                <button type="button" data-jump="overview"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM4 10h16M10 10v9"/></svg><span>任务账本</span><strong id="welcome-tasks">—</strong></button>
+                <button type="button" data-jump="findings"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3a7 7 0 1 0 .01 0ZM15 15l6 6M7 10h6M10 7v6"/></svg><span>全部结论</span><strong id="welcome-findings">—</strong></button>
+                <button type="button" data-jump="inbox"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13l3-8h12l3 8v6H3zM3 13h5l2 3h4l2-3h5"/></svg><span>待我裁决</span><strong id="welcome-inbox">—</strong></button>
+              </div>
+              <div id="recent-work"></div>
+            </div>
+          </div>
           <div class="composer-area">
+            <button id="latest-message" class="btn" type="button" hidden>↓ 回到最新消息</button>
             <div class="chat-chips" id="chat-quick-chips">
               <button type="button" class="btn btn-sm" data-prompt="帮我建项并托管审计本地代码库 docker/range">本地示例 · docker/range</button>
               <button type="button" class="btn btn-sm" data-prompt="总结当前任务的漏洞结论、待人工确认项与剩余预算">总结当前进展</button>
@@ -161,10 +213,10 @@
               <button type="button" class="btn btn-sm" data-prompt="我想从零跑一次授权 SRC，请给出清晰的操作步骤">了解授权流程</button>
             </div>
             <div class="chat-composer">
-              <textarea id="chat-input" class="chat-input" rows="2" maxlength="4000" placeholder="描述授权项目和关注重点，或问“哪些结论还需要我核实？”" aria-label="智能体对话输入"></textarea>
-              <button id="chat-send" class="btn primary" type="button" disabled>发送</button>
+              <textarea id="chat-input" class="chat-input" rows="2" maxlength="4000" placeholder="问问任务进展、证据或待核实的问题…" aria-label="智能体对话输入"></textarea>
+              <button id="chat-send" class="btn primary" type="button" disabled>发送 <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg></button>
             </div>
-            <div class="composer-tip">Enter 发送 · Shift + Enter 换行　请勿粘贴密码、令牌或 Cookie</div>
+            <div class="composer-tip"><span>Enter 发送 · Shift + Enter 换行</span><span>请勿粘贴密码、令牌或 Cookie</span></div>
           </div>
         </div>
       </section>

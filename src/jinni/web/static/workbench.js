@@ -220,6 +220,59 @@ function switchView(viewId) {
   movePill(navigation);
   navigation.querySelector(".active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   if (viewId === "findings") movePill($("filters"));
+  if (viewId === "chat") {
+    if (changed) measureReplies();
+    updateLatestButton();
+  }
+}
+
+const welcome = document.querySelector(".chat-welcome");
+const messages = $("chat-messages");
+
+function renderWelcome(tasks, total) {
+  welcome.querySelector("#welcome-date").textContent = new Intl.DateTimeFormat("zh-CN", {
+    month: "long", day: "numeric", weekday: "long",
+  }).format(new Date());
+  welcome.querySelector("#welcome-tasks").textContent = tasks.length;
+  welcome.querySelector("#welcome-findings").textContent = records.length;
+  welcome.querySelector("#welcome-inbox").textContent = total;
+  welcome.querySelector("#welcome-inbox").classList.toggle("pending", total > 0);
+  welcome.querySelector("#welcome-note").textContent = total
+    ? `有 ${total} 项记录需要核对，可以从待审列表继续。`
+    : tasks.length ? "待审事项已清空。选择任务查看进展，或直接输入问题。" : "从一段对话开始，或打开引导了解工作流程。";
+  const recent = welcome.querySelector("#recent-work");
+  recent.replaceChildren();
+  if (!tasks.length) {
+    const guide = el("button", "打开项目引导  →", "guide-link");
+    guide.addEventListener("click", () => switchView("wizard"));
+    recent.append(guide);
+    return;
+  }
+  const latest = [...tasks].sort((a, b) => b.updated_at - a.updated_at).slice(0, 2);
+  recent.append(el("h3", "最近更新"));
+  for (const task of latest) {
+    const row = el("button", null, "recent-task");
+    row.append(el("span", task.name), badge(task.state), el("small", "查看账本 ↗"));
+    row.addEventListener("click", () => {
+      switchView("overview");
+      locateCard(taskProgress.get(task.task_id)?.parentElement);
+    });
+    recent.append(row);
+  }
+}
+
+for (const link of welcome.querySelectorAll("[data-jump]")) {
+  link.addEventListener("click", () => {
+    if (link.dataset.jump === "findings") {
+      $("finding-task").value = $("finding-search").value = searchQuery = selectedStatus = "";
+      renderFindings();
+    }
+    if (link.dataset.jump === "inbox") {
+      $("review-search").value = "";
+      filterReviews();
+    }
+    switchView(link.dataset.jump);
+  });
 }
 
 function updateCounts(overviewData, inboxData, evalData) {
@@ -228,6 +281,7 @@ function updateCounts(overviewData, inboxData, evalData) {
   const inboxTotal = inboxData.task_groups.reduce((count, group) => count + group.pending_count, 0);
   $("review-summary").textContent = `${inboxData.task_groups.length} 个任务 · ${inboxTotal} 项待处理`;
   $("count-inbox").textContent = String(inboxTotal);
+  renderWelcome(overviewData.tasks, inboxTotal);
   if (evalData && evalData.report) {
     const m = evalData.report.metrics;
     $("count-evaluation").textContent = `${m.passed_cases}/${m.total_cases}`;
@@ -617,6 +671,35 @@ function setGroupOpen(header, open, animate = true) {
   motion.onfinish = () => { panel.hidden = !open; };
 }
 
+function syncReviewToggle() {
+  const visible = $("inbox-items").querySelectorAll(".review-group:not([hidden]) .review-heading");
+  $("review-toggle").disabled = !visible.length;
+  $("review-toggle").textContent = Array.from(visible).some((header) => !openGroups.has(header.dataset.task))
+    ? "全部展开" : "全部收起";
+}
+
+function filterReviews() {
+  const term = $("review-search").value.trim().toLowerCase();
+  const groups = $("inbox-items").querySelectorAll(".review-group");
+  let hits = 0;
+  for (const group of groups) {
+    group.hidden = !group.dataset.search.includes(term);
+    if (!group.hidden) hits++;
+  }
+  $("review-empty").hidden = !groups.length || hits > 0;
+  syncReviewToggle();
+}
+
+$("review-search").addEventListener("input", filterReviews);
+$("review-toggle").addEventListener("click", () => {
+  const headers = $("inbox-items").querySelectorAll(".review-group:not([hidden]) .review-heading");
+  const open = Array.from(headers).some((header) => !openGroups.has(header.dataset.task));
+  for (const header of headers) {
+    if (open !== openGroups.has(header.dataset.task)) setGroupOpen(header, open, headers.length < 5);
+  }
+  syncReviewToggle();
+});
+
 function renderInbox(data) {
   const container = $("inbox-items");
   const drafts = new Map();
@@ -643,7 +726,10 @@ function renderInbox(data) {
     header.append(info, el("span", `待处理 ${group.pending_count}`),
       el("span", `写操作待审批 ${writes}`, writes ? "write-count" : ""), el("span"));
     section.append(header, panel);
-    header.addEventListener("click", () => setGroupOpen(header, !openGroups.has(group.task_id)));
+    header.addEventListener("click", () => {
+      setGroupOpen(header, !openGroups.has(group.task_id));
+      syncReviewToggle();
+    });
     function partition(title, findings, hypotheses = [], intents = [], resumable = []) {
       const size = findings.length + hypotheses.length + intents.length + resumable.length;
       if (!size) return;
@@ -662,9 +748,13 @@ function renderInbox(data) {
     }
     partition("急需你补充 / 裁决", urgent, group.unknown_hypotheses, group.unknown_intents);
     partition("疑点待确认 / 写审批", uncertain, [], [], group.resumable_hypotheses);
+    section.dataset.search = [group.task_name, group.task_id, ...(group.target_hosts || []),
+      ...Array.from(panel.querySelectorAll("article"), (card) => card.dataset.review + " " + card.querySelector("h3").textContent),
+    ].join(" ").toLowerCase();
     setGroupOpen(header, openGroups.has(group.task_id), false);
     container.append(section);
   }
+  filterReviews();
   if (!container.children.length) empty(container, "所有任务已核对完毕，暂无待处理事项。");
 }
 
@@ -1091,6 +1181,22 @@ function sessionControls() {
   for (const btn of $("chat-quick-chips").querySelectorAll("button")) btn.disabled = $("chat-send").disabled;
 }
 
+function filterSessions() {
+  const term = $("session-search").value.trim().toLowerCase();
+  const list = $("session-list");
+  for (const [i, row] of list.querySelectorAll(".session").entries()) {
+    const session = sessions[i];
+    row.hidden = ![session.title, session.preview].join(" ").toLowerCase().includes(term);
+  }
+  list.querySelector(".empty")?.remove();
+  if (term && !list.querySelector(".session:not([hidden])")) list.append(el("div", "没有匹配的对话", "empty"));
+}
+
+$("session-search").addEventListener("input", filterSessions);
+document.addEventListener("pointerdown", (event) => {
+  if (!$("session-panel").contains(event.target)) $("session-toggle").setAttribute("aria-expanded", "false");
+});
+
 function renderSessions() {
   const list = $("session-list");
   list.replaceChildren();
@@ -1120,6 +1226,7 @@ function renderSessions() {
     row.append(open, remove);
     list.append(row);
   }
+  filterSessions();
   sessionControls();
 }
 
@@ -1155,6 +1262,7 @@ async function editSession(deleteId) {
       }
     } else {
       const data = await api("/api/chat/sessions", "POST", "{}");
+      $("session-search").value = "";
       sessions.unshift(data.session);
       await selectSession(data.session.session_id, true);
       $("session-list").scrollTop = 0;
@@ -1361,8 +1469,11 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
 
   card.append(top, context, bar, msgNode, earlier, timeline, results, actionsRow, details);
   paint(job);
-  if (origin === activeSessionId) container.append(card);
-  container.scrollTop = container.scrollHeight;
+  if (origin === activeSessionId) {
+    container.append(card);
+    if ($("latest-message").hidden) container.scrollTop = container.scrollHeight;
+    updateLatestButton();
+  }
   notice("已提交，可在对话中查看进度。");
 
   const jobPath = `/api/jobs/${encodeURIComponent(job.job_id)}`;
@@ -1523,13 +1634,28 @@ function measureReplies() {
 
 new ResizeObserver(measureReplies).observe($("chat-messages"));
 
-function renderChatMessages() {
+function updateLatestButton() {
+  $("latest-message").hidden = !chatTurns.length || messages.scrollHeight - messages.scrollTop - messages.clientHeight < 72;
+}
+
+messages.addEventListener("scroll", updateLatestButton, { passive: true });
+new ResizeObserver(updateLatestButton).observe(messages);
+$("latest-message").addEventListener("click", () => {
+  messages.scrollTo({ top: messages.scrollHeight, behavior: reducedMotion.matches ? "instant" : "smooth" });
+  $("chat-input").focus({ preventScroll: true });
+});
+
+function renderChatMessages(keepPosition = false) {
   const container = $("chat-messages");
   if (!container) return;
+  const previousTop = container.scrollTop;
+  const reading = keepPosition && container.scrollHeight - previousTop - container.clientHeight > 72;
+  const expanded = new Set();
+  if (keepPosition) {
+    for (const doc of container.querySelectorAll(".reply-document.expanded")) expanded.add(doc.dataset.turn);
+  }
   container.replaceChildren();
   if (!chatTurns.length) {
-    const welcome = el("div", null, "chat-welcome");
-    welcome.append(el("h2", "新对话"), el("p", "选择任务或结论，查看进展、核对证据，或直接输入问题。"));
     container.append(welcome);
   }
   sessionControls();
@@ -1555,7 +1681,10 @@ function renderChatMessages() {
           : turn.mode === "offline_fallback"
             ? "离线降级"
             : "离线副驾驶";
-      a.append(el("div", `Jinni · ${modeTag}`, "chat-role"), replyDocument(turn.reply));
+      const doc = replyDocument(turn.reply);
+      doc.dataset.turn = String(index);
+      if (expanded.has(doc.dataset.turn)) doc.querySelector(".expand-reply").click();
+      a.append(el("div", `Jinni · ${modeTag}`, "chat-role"), doc);
       const actionsList = turn.suggested_actions || [];
       if (actionsList.length) {
         const bar = el("div", null, "chat-actions");
@@ -1572,7 +1701,8 @@ function renderChatMessages() {
     appendTimelines(index + 1);
   }
   measureReplies();
-  container.scrollTop = container.scrollHeight;
+  container.scrollTop = reading ? previousTop : chatTurns.length ? container.scrollHeight : 0;
+  updateLatestButton();
 }
 
 async function sendChatMessage(rawText) {
@@ -1614,7 +1744,7 @@ async function sendChatMessage(rawText) {
     notice(e.message, true);
   } finally {
     pendingTurns.delete(id);
-    if (id === activeSessionId) renderChatMessages();
+    if (id === activeSessionId) renderChatMessages(true);
     renderSessions();
     refreshSessions().catch((error) => notice(error.message, true));
   }
@@ -1735,12 +1865,21 @@ function commands() {
       locateCard(taskProgress.get(id)?.parentElement);
     } });
   }
+  for (const session of sessions) {
+    actions.push({ title: session.title, kind: "对话", keywords: session.preview, run: () => {
+      $("session-search").value = "";
+      switchView("chat");
+      selectSession(session.session_id);
+    } });
+  }
   for (const [key, item] of reviewTargets) {
     actions.push({ title: item.title, kind: "待审", subtitle: item.task, keywords: key, run: () => {
       const target = reviewTargets.get(key);
       if (!target) return notice("该记录已不在待审列表。");
       switchView("inbox");
+      $("review-search").value = "";
       setGroupOpen(target.header, true, false);
+      filterReviews();
       locateCard(target.card);
     } });
   }
@@ -1826,6 +1965,11 @@ $("close-drawer").addEventListener("click", closeDrawer);
 
 document.addEventListener("keydown", (e) => {
   if (e.isComposing || drawer.open) return;
+  if (e.key === "Escape" && !palette.open && $("session-toggle").getAttribute("aria-expanded") === "true") {
+    $("session-toggle").setAttribute("aria-expanded", "false");
+    $("session-toggle").focus();
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     if (!e.repeat) togglePalette();
