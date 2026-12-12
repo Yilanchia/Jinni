@@ -22,14 +22,14 @@ import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from jinni.common.clock import SystemClock
 from jinni.common.config import RuntimeConfig
 from jinni.common.idgen import UlidIdGen
 from jinni.common.json_util import strip_json_fence
 from jinni.contracts.artifact import Artifact
-from jinni.contracts.egress import READ_ONLY_HTTP_METHODS, ExecuteRequest
+from jinni.contracts.egress import READ_ONLY_HTTP_METHODS, ExecuteReceipt, ExecuteRequest
 from jinni.contracts.enums import (
     ActionRisk,
     ActionType,
@@ -72,6 +72,7 @@ from jinni.packs.webapi.site_recon import (
     extract_from_html,
     extract_paths_from_robots,
     extract_paths_from_sitemap,
+    normalize_target_url,
     paths_to_ekg_batch,
 )
 from jinni.report.render import CredentialLeakError, assert_no_credentials
@@ -83,6 +84,7 @@ _ALLOWED_WEBAPI_ACTIONS: frozenset[str] = frozenset(
         "list_findings",
         "list_principals",
         "probe_readonly",
+        "probe_url",
         "propose_hypothesis",
         "verify_hypothesis",
         "record_coverage",
@@ -102,39 +104,45 @@ _COVERED_RESULTS: frozenset[str] = frozenset({"none", "skip", "verified"})
 _WRITE_HTTP_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 _WEBAPI_AGENT_SYSTEM_PROMPT = (
-    "你是 Jinni 本地授权安全研究平台（防御性访问控制与越权审计引擎）的自主规划智能体，"
-    "采用 ReAct 多轮取证模式。\n"
+    "你是 Jinni 本地授权安全研究平台（防御性访问控制与越权审计引擎）的自主研究大脑 2.0，"
+    "采用假设驱动的 ReAct 深度推理与取证模式。\n"
     "所有目标均已通过作用域校验与书面授权，只读探针与差分实证由网关与隔离金库受控执行。\n"
     "你只能在以下白名单工具中单轮选择 1 个调用，或调用 finish 结束：\n"
     '1. "list_endpoints": {"filter_text": "<可选过滤关键字>", "limit": 30}'
-    "（已按攻击面排序分降序，score 仅用于聚焦优先级而非漏洞定性）\n"
+    "（按攻击面排序分降序，score 仅用于优先切入而非漏洞定性）\n"
     '2. "inspect_endpoint": {"endpoint_node_id": "<node_id>"}\n'
     '3. "list_findings": {"status": "<可选状态>", "limit": 20}\n'
     '4. "list_principals": {}\n'
     '5. "probe_readonly": {"endpoint_node_id": "<node_id>", "principal": "<主体名>", '
     '"path_params": {"<参数名>": "<值>"}, "query_params": {"<键>": "<值>"}}\n'
-    '6. "propose_hypothesis": {"endpoint_node_id": "<node_id>", '
+    '6. "probe_url": {"path": "<域内路径如 /api/v2/admin/users/1 或完整同域URL>", '
+    '"principal": "<主体名，默认 anon>", "method": "GET"|"HEAD"|"OPTIONS", '
+    '"query_params": {"<键>": "<值>"}, "host": "<可选同Scope主机>"}\n'
+    "（自由只读探索工具：可直接验证你推理出的新路径、相邻接口、版本回退、参数变形或隐藏管理路由；"
+    "命中非 404 接口将自动写入 EKG 图谱并返回 discovered_endpoint_node_id 供立即提案验证）\n"
+    '7. "propose_hypothesis": {"endpoint_node_id": "<node_id>", '
     '"vuln_class": "BOLA"|"BFLA"|"UNAUTH", "title": "<简洁中文标题>", '
     '"rationale": "<结合探针或灰盒线索的依据>", "risk": "READ_ONLY"|"STATE_MUTATING", '
-    '"sample_id": "<可选>", "write_payload_hint": {}}\n'
-    '7. "verify_hypothesis": {"hypothesis_id": "<hyp_id>"} '
+    '"sample_id": "<可选>", "sensitive_fields": ["/tax_id"], "write_payload_hint": {}}\n'
+    '8. "verify_hypothesis": {"hypothesis_id": "<hyp_id>"} '
     "（调度独立 Verifier 执行四点差分回放实证并返回真实 Verdict；"
     "STATE_MUTATING 写端点将被保守拒绝发包并转 INDETERMINATE）\n"
-    '8. "record_coverage": {"asset_key": "<端点 canonical_key>", "tried": "<尝试摘要>", '
+    '9. "record_coverage": {"asset_key": "<端点 canonical_key>", "tried": "<尝试摘要>", '
     '"result": "observed"|"lead"|"verified"|"none"|"skip"|"blocked"|"error", '
     '"evidence_ref": "<可选>", "note": "<可选>"}\n'
-    '9. "get_coverage": {"asset_filter": "<可选过滤>", "limit": 30}\n'
-    '10. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
-    "聚焦与止损纪律：\n"
+    '10. "get_coverage": {"asset_filter": "<可选过滤>", "limit": 30}\n'
+    '11. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
+    "自主深度思考与止损纪律：\n"
+    "- 不要拘泥于固定顺序：主动结合重点关注方向、响应报错、资源 ID 规律与相邻版本形成新假设，"
+    "善用 probe_url 发散验证后再用 propose_hypothesis + verify_hypothesis 闭环实证。\n"
     "- 绝不可直接宣称 CONFIRMED；漏洞实证必须留给 verify_hypothesis 或人工写操作审批。\n"
-    "- 优先从 surface_score 最高且 coverage_status 为 untested 的端点切入，"
-    "一次聚焦一条假设推进。\n"
+    "- 优先切入 surface_score 最高且 coverage_status 为 untested 的资产，一次聚焦一条假设深挖。\n"
     '- 同一端点连续 2 次探测/验证无新进展，立刻调用 record_coverage(..., result="skip") '
     "记录卡点并换向。\n"
-    "- probe_readonly 仅允许 GET/HEAD/OPTIONS；写端点请直接调用 propose_hypothesis"
-    '（risk="STATE_MUTATING"）。\n'
+    "- probe_readonly 与 probe_url 仅允许 GET/HEAD/OPTIONS 且严禁越出授权 Scope；"
+    '写端点请直接调用 propose_hypothesis(..., risk="STATE_MUTATING") 等待审批。\n'
     "- 每一轮严格只输出单个合法 JSON 对象：\n"
-    '  工具轮：{"thought": "<分析与策略>", "action": "<tool_name>", "args": {...}}\n'
+    '  工具轮：{"thought": "<自由分析与策略>", "action": "<tool_name>", "args": {...}}\n'
     '  或结束轮：{"thought": "<总结>", "action": "finish", "summary": "...", "next_steps": [...]}'
 )
 
@@ -258,6 +266,33 @@ class WebApiToolbox:
         self._allowed_principals = frozenset(
             {"anon", *(p.principal for p in principals.principals)}
         )
+        self._scope = self._load_task_scope()
+
+    def _load_task_scope(self) -> ScopeConfig:
+        row = read_one(self._db, "SELECT scope_json FROM tasks WHERE task_id=?", (self._task_id,))
+        if row is not None and row["scope_json"]:
+            with contextlib.suppress(ValueError, TypeError):
+                return ScopeConfig.model_validate_json(str(row["scope_json"]))
+        return ScopeConfig()
+
+    def _default_target_host(self) -> str:
+        rows = read_all(
+            self._db,
+            "SELECT attrs_json FROM ekg_nodes WHERE task_id=? AND type='Endpoint' LIMIT 10",
+            (self._task_id,),
+        )
+        for row in rows:
+            attrs = json.loads(str(row["attrs_json"] or "{}"))
+            h = str(attrs.get("host") or "").strip().lower()
+            if h:
+                return h
+        if self._scope.allowed_hosts:
+            host = str(self._scope.allowed_hosts[0]).strip().lower()
+            fmt_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            if len(self._scope.allowed_ports) == 1:
+                return f"{fmt_host}:{self._scope.allowed_ports[0]}"
+            return fmt_host
+        raise ValueError("task has no configured target host or allowed_hosts in scope")
 
     @property
     def probes_sent(self) -> int:
@@ -433,6 +468,61 @@ class WebApiToolbox:
             "available_probe_principals": sorted(self._allowed_principals),
         }
 
+    def _build_and_record_probe_obs(
+        self,
+        *,
+        exec_rcp: ExecuteReceipt,
+        art_id: str | None,
+        principal: str,
+        method: str,
+        asset_key: str,
+        tried: str,
+        extra: dict[str, Any],
+    ) -> dict[str, Any]:
+        body_text = ""
+        if exec_rcp.evidence_sha256 is not None:
+            body_text = _load_body_from_cas(self._cas, exec_rcp)
+
+        json_keys: list[str] = []
+        if body_text:
+            with contextlib.suppress(ValueError):
+                parsed_body = json.loads(body_text)
+                if isinstance(parsed_body, dict):
+                    json_keys = [str(k)[:50] for k in list(parsed_body.keys())[:20]]
+
+        safe_headers = {
+            k.lower(): str(v)[:120]
+            for k, v in exec_rcp.response_headers_sanitized.items()
+            if k.lower() in _SAFE_RESPONSE_HEADERS
+        }
+        obs: dict[str, Any] = {
+            **extra,
+            "principal": principal,
+            "method": method,
+            "outcome": exec_rcp.outcome.value,
+            "status_code": exec_rcp.status_code,
+            "block_reason": exec_rcp.block_reason.value if exec_rcp.block_reason else None,
+            "evidence_id": exec_rcp.evidence_id,
+            "artifact_id": art_id,
+            "headers": safe_headers,
+            "json_keys": json_keys,
+            "body_preview": body_text[:1200],
+        }
+        self._scan(obs)
+        with contextlib.suppress(ValueError):
+            record_coverage_note(
+                self._db,
+                task_id=self._task_id,
+                asset_key=asset_key,
+                tried=tried,
+                result="observed" if exec_rcp.outcome is Outcome.OK else "blocked",
+                evidence_ref=str(exec_rcp.evidence_id or ""),
+                note=f"status={exec_rcp.status_code}",
+                source="auto",
+                canaries=self._canaries,
+            )
+        return obs
+
     def probe_readonly(
         self,
         *,
@@ -500,49 +590,158 @@ class WebApiToolbox:
             return {"error": err or "BUDGET_EXHAUSTED: 任务 HTTP 预算已耗尽"}
         self._probes_sent += 1
 
-        body_text = ""
-        if exec_rcp.evidence_sha256 is not None:
-            body_text = _load_body_from_cas(self._cas, exec_rcp)
+        return self._build_and_record_probe_obs(
+            exec_rcp=exec_rcp,
+            art_id=art_id,
+            principal=clean_prin,
+            method=method,
+            asset_key=str(row["canonical_key"]),
+            tried=f"probe_readonly:{clean_prin}",
+            extra={"endpoint_node_id": nid},
+        )
 
-        json_keys: list[str] = []
-        if body_text:
-            with contextlib.suppress(ValueError):
-                parsed_body = json.loads(body_text)
-                if isinstance(parsed_body, dict):
-                    json_keys = [str(k)[:50] for k in list(parsed_body.keys())[:20]]
+    def probe_url(
+        self,
+        *,
+        path: str,
+        principal: str = "anon",
+        method: str = "GET",
+        query_params: dict[str, Any] | None = None,
+        host: str = "",
+    ) -> dict[str, Any]:
+        """域内自由只读探索工具：验证推理路径并在命中时自动沉淀进 EKG 图谱。"""
+        if self._egress is None:
+            return {
+                "error": (
+                    "EGRESS_UNAVAILABLE: 当前未配置出站网关（gateway_url），"
+                    "无法发出域内自由探测请求。"
+                )
+            }
+        if self._probes_sent >= self._max_probes:
+            return {
+                "error": (
+                    f"PROBE_LIMIT_REACHED: 已达到本次托管只读探针上限 ({self._max_probes})，"
+                    "请基于现有观测收敛并调用 finish。"
+                )
+            }
 
-        safe_headers = {
-            k.lower(): str(v)[:120]
-            for k, v in exec_rcp.response_headers_sanitized.items()
-            if k.lower() in _SAFE_RESPONSE_HEADERS
-        }
-        obs = {
-            "endpoint_node_id": nid,
-            "principal": clean_prin,
-            "method": method,
-            "outcome": exec_rcp.outcome.value,
-            "status_code": exec_rcp.status_code,
-            "block_reason": exec_rcp.block_reason.value if exec_rcp.block_reason else None,
-            "evidence_id": exec_rcp.evidence_id,
-            "artifact_id": art_id,
-            "headers": safe_headers,
-            "json_keys": json_keys,
-            "body_preview": body_text[:1200],
-        }
-        self._scan(obs)
-        with contextlib.suppress(ValueError):
-            record_coverage_note(
-                self._db,
-                task_id=self._task_id,
-                asset_key=str(row["canonical_key"]),
-                tried=f"probe_readonly:{clean_prin}",
-                result="observed" if exec_rcp.outcome is Outcome.OK else "blocked",
-                evidence_ref=str(exec_rcp.evidence_id or ""),
-                note=f"status={exec_rcp.status_code}",
-                source="auto",
-                canaries=self._canaries,
+        clean_method = str(method or "GET").strip().upper()
+        if clean_method not in READ_ONLY_HTTP_METHODS:
+            return {
+                "error": (
+                    f"WRITE_BLOCKED: probe_url 仅允许 GET/HEAD/OPTIONS（当前为 {clean_method}）；"
+                    '写操作端点请先入图后调用 propose_hypothesis(..., risk="STATE_MUTATING")。'
+                )
+            }
+
+        clean_prin = str(principal or "anon").strip().lower()
+        if clean_prin not in self._allowed_principals:
+            raise ValueError(
+                f"principal {clean_prin!r} not in allowed list {sorted(self._allowed_principals)}"
             )
-        return obs
+
+        raw_path = str(path or "").strip()
+        if not raw_path or any(ch.isspace() for ch in raw_path):
+            return {"error": "INVALID_TARGET: path 不能为空或包含空白字符。"}
+
+        eff_scheme = self._scheme
+        if "://" in raw_path:
+            try:
+                url_scheme, eff_host, exp_port = normalize_target_url(raw_path)
+            except ValueError as exc:
+                return {"error": f"OUT_OF_SCOPE: 非法或被拒绝的目标地址（{exc}）。"}
+            eff_scheme = url_scheme
+            parsed_u = urlsplit(raw_path)
+            base_path = parsed_u.path or "/"
+            existing_query = parsed_u.query
+        else:
+            if raw_path.startswith("//") or not raw_path.startswith("/") or len(raw_path) > 256:
+                return {
+                    "error": "INVALID_TARGET: 相对 path 必须以单斜杠 / 开头且不超过 256 字符。"
+                }
+            if host and host.strip():
+                try:
+                    _, eff_host, exp_port = normalize_target_url(host)
+                except ValueError as exc:
+                    return {"error": f"OUT_OF_SCOPE: 非法主机地址（{exc}）。"}
+            else:
+                eff_host = self._default_target_host()
+                _, eff_host, exp_port = normalize_target_url(f"{eff_scheme}://{eff_host}")
+            base_path, _, existing_query = raw_path.partition("?")
+
+        if ".." in base_path.split("/"):
+            return {"error": "INVALID_TARGET: path 不允许包含 .. 路径穿越段。"}
+
+        hostname = (
+            eff_host.rsplit(":", 1)[0]
+            if ":" in eff_host and not eff_host.endswith("]")
+            else eff_host
+        ).strip("[]")
+        eff_port = exp_port or (443 if eff_scheme == "https" else 80)
+        if not self._scope.is_host_allowed(hostname, eff_port):
+            return {"error": f"OUT_OF_SCOPE: 目标 {eff_host} 不在当前授权 Scope 内，已拦截。"}
+
+        url = f"{eff_scheme}://{eff_host}{base_path}"
+        if existing_query:
+            url = f"{url}?{existing_query}"
+        if isinstance(query_params, dict) and query_params:
+            items = [(str(k)[:60], str(v)[:180]) for k, v in list(query_params.items())[:12]]
+            if items:
+                sep = "&" if "?" in url else "?"
+                url = url + sep + urlencode(items)
+        self._scan(url)
+
+        exec_rcp, art_id, err = self._execute_readonly_http(
+            method=clean_method,
+            url=url,
+            principal=clean_prin,
+            slot="autonomous_freeform_probe",
+        )
+        if err is not None or exec_rcp is None:
+            return {"error": err or "BUDGET_EXHAUSTED: 任务 HTTP 预算已耗尽"}
+        self._probes_sent += 1
+
+        discovered_nid: str | None = None
+        discovered_key: str | None = None
+        if (
+            exec_rcp.outcome is Outcome.OK
+            and exec_rcp.status_code is not None
+            and exec_rcp.status_code < 404
+        ):
+            with contextlib.suppress(ValueError):
+                batch = paths_to_ekg_batch([base_path], host=eff_host, scope=self._scope)
+                if batch.nodes:
+                    discovered_key = batch.nodes[0].canonical_key
+                    with Writer(self._db) as writer:
+                        EkgStore(writer, self._clock, self._idgen).ingest(
+                            self._task_id,
+                            "AGENT_DISCOVERY",
+                            batch,
+                            source_artifact_id=art_id,
+                        )
+                    ep_row = read_one(
+                        self._db,
+                        "SELECT node_id FROM ekg_nodes"
+                        " WHERE task_id=? AND type='Endpoint' AND canonical_key=?",
+                        (self._task_id, discovered_key),
+                    )
+                    if ep_row is not None:
+                        discovered_nid = str(ep_row["node_id"])
+
+        return self._build_and_record_probe_obs(
+            exec_rcp=exec_rcp,
+            art_id=art_id,
+            principal=clean_prin,
+            method=clean_method,
+            asset_key=discovered_key or f"{clean_method} {eff_host} {base_path}",
+            tried=f"probe_url:{clean_prin}",
+            extra={
+                "probed_path": base_path,
+                "probed_host": eff_host,
+                "discovered_endpoint_node_id": discovered_nid,
+                "discovered_canonical_key": discovered_key,
+            },
+        )
 
     def propose_hypothesis(
         self,
@@ -553,6 +752,7 @@ class WebApiToolbox:
         rationale: str,
         risk: str = "READ_ONLY",
         sample_id: str = "",
+        sensitive_fields: Sequence[str] | None = None,
         write_payload_hint: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         nid = str(endpoint_node_id or "").strip()
@@ -602,9 +802,19 @@ class WebApiToolbox:
             id_param_dict = {"where": "path" if "{id" in path_t else "query", "name": "id"}
             resolved_sample = str(sample_id or "1")
 
-        sensitive_fields = [
+        merged_sf: list[str] = [
             str(ptr) for ptr in (attrs.get("response_field_pointers") or []) if ptr
         ]
+        if sensitive_fields:
+            self._scan(list(sensitive_fields))
+            for raw_ptr in sensitive_fields[:8]:
+                clean_ptr = str(raw_ptr or "").strip()[:120]
+                if not clean_ptr:
+                    continue
+                if not clean_ptr.startswith("/"):
+                    clean_ptr = "/" + clean_ptr.lstrip(".")
+                if clean_ptr not in merged_sf:
+                    merged_sf.append(clean_ptr)
 
         hid = self._idgen.new_id("hyp")
         now = self._clock.now_ms()
@@ -616,7 +826,7 @@ class WebApiToolbox:
             "path_template": path_t,
             "protocol": str(attrs.get("protocol") or "REST"),
             "id_param": id_param_dict,
-            "sensitive_fields": sensitive_fields,
+            "sensitive_fields": merged_sf,
             "owner_principal": owner_p if vclass is not VulnClass.UNAUTH else "anon",
             "other_principal": other_p,
             "resource_id_owned": resolved_sample,
@@ -945,8 +1155,18 @@ class WebApiToolbox:
                     path_params=raw_pp if isinstance(raw_pp, dict) else None,
                     query_params=raw_qp if isinstance(raw_qp, dict) else None,
                 )
+            if action == "probe_url":
+                raw_qp = args.get("query_params")
+                return self.probe_url(
+                    path=str(args.get("path") or ""),
+                    principal=str(args.get("principal") or "anon"),
+                    method=str(args.get("method") or "GET"),
+                    query_params=raw_qp if isinstance(raw_qp, dict) else None,
+                    host=str(args.get("host") or ""),
+                )
             if action == "propose_hypothesis":
                 raw_hint = args.get("write_payload_hint")
+                raw_sf = args.get("sensitive_fields")
                 return self.propose_hypothesis(
                     endpoint_node_id=str(args.get("endpoint_node_id") or ""),
                     vuln_class=str(args.get("vuln_class") or "BOLA"),
@@ -954,6 +1174,11 @@ class WebApiToolbox:
                     rationale=str(args.get("rationale") or ""),
                     risk=str(args.get("risk") or "READ_ONLY"),
                     sample_id=str(args.get("sample_id") or ""),
+                    sensitive_fields=(
+                        [str(s) for s in raw_sf if isinstance(s, str)]
+                        if isinstance(raw_sf, list)
+                        else None
+                    ),
                     write_payload_hint=raw_hint if isinstance(raw_hint, dict) else None,
                 )
             if action == "verify_hypothesis":
@@ -1035,9 +1260,9 @@ def _record_webapi_agent_step(
 
 
 def _window_messages(messages: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
-    if len(messages) <= 14:
+    if len(messages) <= 18:
         return tuple(messages)
-    return tuple([messages[0], messages[1], *messages[-12:]])
+    return tuple([messages[0], messages[1], *messages[-16:]])
 
 
 def _run_offline_strategy(toolbox: WebApiToolbox) -> None:
@@ -1235,8 +1460,8 @@ def run_autonomous_webapi_agent(
     scheme: str = "https",
     focus_hint: str = "",
     canaries: Sequence[str] = (),
-    max_turns: int = 10,
-    max_probes: int = 12,
+    max_turns: int = 14,
+    max_probes: int = 18,
     max_verifications: int = 5,
     on_progress: Callable[[str, int, str], None] | None = None,
     check_cancelled: Callable[[], None] | None = None,
@@ -1453,7 +1678,7 @@ def run_autonomous_webapi_agent(
                     "role": "user",
                     "content": (
                         f"未知 action={action!r}；仅可使用 list_endpoints / inspect_endpoint / "
-                        "list_findings / list_principals / probe_readonly / "
+                        "list_findings / list_principals / probe_readonly / probe_url / "
                         "propose_hypothesis / verify_hypothesis / record_coverage / "
                         "get_coverage / finish。"
                     ),

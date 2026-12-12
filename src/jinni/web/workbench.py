@@ -1344,8 +1344,8 @@ def create_app(
                     webapi_res = _execute_webapi_autonomous(
                         tid,
                         scheme=mission_scheme,
-                        max_turns=8,
-                        max_probes=10,
+                        max_turns=12,
+                        max_probes=16,
                         can_probe=has_gw,
                         handle=handle,
                         focus_hint=focus_hint,
@@ -1763,12 +1763,12 @@ def create_app(
             scheme = str(body.get("scheme") or "https").strip().lower()
             if scheme not in ("https", "http"):
                 raise ValueError("scheme must be https or http")
-            max_turns = int(body.get("max_turns", 8))
-            if not 1 <= max_turns <= 16:
-                raise ValueError("max_turns must be in 1..16")
-            max_probes = int(body.get("max_probes", 10))
-            if not 0 <= max_probes <= 20:
-                raise ValueError("max_probes must be in 0..20")
+            max_turns = int(body.get("max_turns", 12))
+            if not 1 <= max_turns <= 24:
+                raise ValueError("max_turns must be in 1..24")
+            max_probes = int(body.get("max_probes", 16))
+            if not 0 <= max_probes <= 30:
+                raise ValueError("max_probes must be in 0..30")
             scan(body)
         except (ValueError, KeyError, TypeError, JinniError):
             raise HTTPException(400, "Invalid run-autonomous parameters") from None
