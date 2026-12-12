@@ -30,10 +30,15 @@ function el(tag, text, cls) {
   return node;
 }
 
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+let toastTimer;
 function notice(message, error = false) {
   const node = $("notice");
-  node.textContent = message;
+  clearTimeout(toastTimer);
   node.className = error ? "error" : "";
+  node.textContent = message;
+  requestAnimationFrame(() => node.classList.add("visible"));
+  toastTimer = setTimeout(() => node.classList.remove("visible"), error ? 6500 : 3500);
 }
 
 async function api(path, method = "GET", body) {
@@ -164,7 +169,38 @@ function budgetBar(parent, label, used, max, checkBudget = true) {
   parent.append(line);
 }
 
+// Shared-layout navigation pill. Keep one surface per strip, including when tabs wrap.
+function movePill(strip) {
+  const active = strip.querySelector("button.active");
+  if (!active?.offsetWidth) return;
+  let pill = strip.querySelector(".layout-pill");
+  if (!pill) {
+    pill = el("span", null, "layout-pill");
+    pill.setAttribute("aria-hidden", "true");
+    strip.prepend(pill);
+  }
+  pill.style.transform = `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`;
+  pill.style.width = active.offsetWidth + "px";
+  pill.style.height = active.offsetHeight + "px";
+}
+
+const navigation = document.querySelector("nav");
+const pillObserver = new ResizeObserver(() => {
+  movePill(navigation);
+  movePill($("filters"));
+});
+pillObserver.observe(navigation);
+pillObserver.observe($("filters"));
+
+function stagger(node, index) {
+  if (index >= 8) return;
+  node.classList.add("stagger");
+  node.style.animationDelay = index * 16 + "ms";
+}
+
 function switchView(viewId) {
+  if (!$(viewId)?.classList.contains("view")) return;
+  const changed = activeView !== viewId;
   activeView = viewId;
   document.querySelectorAll(".view").forEach((view) => {
     view.hidden = view.id !== viewId;
@@ -173,22 +209,24 @@ function switchView(viewId) {
   document.querySelectorAll("[data-view]").forEach((btn) => {
     const isTarget = btn.dataset.view === viewId;
     btn.classList.toggle("active", isTarget);
+    btn.setAttribute("aria-current", String(isTarget));
     if (isTarget) {
       const labelSpan = btn.querySelector("span");
       titleText = (labelSpan ? labelSpan.textContent : btn.textContent).trim();
     }
   });
   if (titleText) $("view-title").textContent = titleText;
+  if (changed) document.querySelector("main").scrollTop = 0;
+  movePill(navigation);
+  navigation.querySelector(".active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (viewId === "findings") movePill($("filters"));
 }
 
 function updateCounts(overviewData, inboxData, evalData) {
   $("count-overview").textContent = String(overviewData.tasks.length);
   $("count-findings").textContent = String(records.length);
-  const inboxTotal =
-    inboxData.findings.length +
-    inboxData.unknown_hypotheses.length +
-    inboxData.unknown_intents.length +
-    (inboxData.resumable_hypotheses || []).length;
+  const inboxTotal = inboxData.task_groups.reduce((count, group) => count + group.pending_count, 0);
+  $("review-summary").textContent = `${inboxData.task_groups.length} 个任务 · ${inboxTotal} 项待处理`;
   $("count-inbox").textContent = String(inboxTotal);
   if (evalData && evalData.report) {
     const m = evalData.report.metrics;
@@ -222,6 +260,7 @@ function renderOverview(data) {
 
     const progress = el("div");
     taskProgress.set(task.task_id, progress);
+    card.tabIndex = -1;
     card.append(progress);
     const taskActions = el("div", null, "actions");
     const checkBtn = el("button", "检查就绪状态", "btn btn-sm");
@@ -332,10 +371,28 @@ function matchesStatus(record, status) {
   return !status || record.status === status || (status === "RETRACTED" && record.status === "FALSIFIED");
 }
 
+function matchesTask(record) {
+  return !$("finding-task").value || record.task_id === $("finding-task").value;
+}
+
+function taskOption(name, id) {
+  const option = el("option", name);
+  option.value = id;
+  return option;
+}
+
+function syncTaskFilter() {
+  const select = $("finding-task");
+  const previous = select.value;
+  select.replaceChildren(taskOption("全部任务", ""));
+  for (const [id, name] of taskNames) select.append(taskOption(name, id));
+  if (taskNames.has(previous)) select.value = previous;
+}
+
 function visibleFindings() {
   const q = searchQuery.trim().toLowerCase();
   return records.filter((r) => {
-    if (!matchesStatus(r, selectedStatus)) return false;
+    if (!matchesTask(r) || !matchesStatus(r, selectedStatus)) return false;
     if (!q) return true;
     const haystack = [
       r.title,
@@ -383,7 +440,7 @@ function renderFindingDetail(record) {
   if (!record.evidence_chain.length) {
     evBlock.append(el("p", "暂无网关证据链记录。", "mono-meta"));
   } else {
-    for (const ev of record.evidence_chain) {
+    for (const ev of record.evidence_chain || []) {
       const btn = el("button", null, "evidence-btn");
       btn.type = "button";
       btn.append(
@@ -446,7 +503,7 @@ async function downloadFindingExport(button, taskId, findingId, format) {
   }
 }
 
-function renderFindings() {
+function renderFindings(animate = true) {
   const visible = visibleFindings();
   if (!visible.length) {
     selectedFindingKey = "";
@@ -461,6 +518,7 @@ function renderFindings() {
     const isSelected = key === selectedFindingKey;
     const item = el("button", null, isSelected ? "finding-item selected" : "finding-item");
     item.type = "button";
+    if (animate) stagger(item, listEl.childElementCount);
     item.setAttribute("role", "option");
     item.setAttribute("aria-selected", String(isSelected));
 
@@ -468,11 +526,12 @@ function renderFindings() {
     top.append(badge(r.status), riskTag(r), el("span", label(r.vuln_class), "mono-meta"));
     item.append(top, el("div", readable(r.title), "finding-item-title"), el("div", r.target, "finding-item-target"));
 
-    item.append(el("span", shortId(r.finding_id), "mono-meta"));
+    item.append(el("span", [taskNames.get(r.task_id), shortId(r.finding_id)].filter(Boolean).join(" · "), "mono-meta"));
     findingProgress(item, r);
     item.addEventListener("click", () => {
       selectedFindingKey = key;
-      renderFindings();
+      renderFindings(false);
+      listEl.querySelector(".selected")?.focus({ preventScroll: true });
     });
     listEl.append(item);
   }
@@ -483,19 +542,28 @@ function renderFindings() {
   const current = visible.find((r) => findingKey(r) === selectedFindingKey) || null;
   renderFindingDetail(current);
 
-  $("filters").replaceChildren();
-  for (const status of ["", ...STATES]) {
-    const count = records.filter((r) => matchesStatus(r, status)).length;
-    const b = el("button", `${status ? label(status).split("（")[0] : "全部"} ${count}`, status === selectedStatus ? "active" : "");
-    b.type = "button";
-    b.setAttribute("aria-pressed", String(status === selectedStatus));
-    b.addEventListener("click", () => {
-      selectedStatus = status;
-      renderFindings();
-    });
-    $("filters").append(b);
+  const filters = $("filters");
+  for (const [index, status] of ["", ...STATES].entries()) {
+    const count = records.filter((r) => matchesTask(r) && matchesStatus(r, status)).length;
+    let button = filters.querySelectorAll("button")[index];
+    if (!button) {
+      button = el("button");
+      button.type = "button";
+      button.append(el("span"));
+      button.addEventListener("click", () => {
+        selectedStatus = status;
+        renderFindings();
+      });
+      filters.append(button);
+    }
+    button.firstChild.textContent = `${status ? label(status).split("（")[0] : "全部"} ${count}`;
+    button.classList.toggle("active", status === selectedStatus);
+    button.setAttribute("aria-pressed", String(status === selectedStatus));
   }
+  movePill(filters);
 }
+
+$("finding-task").addEventListener("change", () => renderFindings());
 
 function resolutionControls(card, taskId, findingId, allowConfirm) {
   const box = el("div", null, "detail-block");
@@ -519,20 +587,100 @@ function resolutionControls(card, taskId, findingId, allowConfirm) {
   card.append(box);
 }
 
+const reviewTargets = new Map();
+const openGroups = new Set();
+
+function needsWriteReview(record) {
+  return record.unverified_boundaries?.some((text) => text.includes("STATE_MUTATING")) ||
+    record.reason_codes?.includes("WRITE_INTENT_UNKNOWN");
+}
+
+function setGroupOpen(header, open, animate = true) {
+  const panel = header.nextElementSibling;
+  const id = header.dataset.task;
+  if (open) openGroups.add(id);
+  else openGroups.delete(id);
+  header.setAttribute("aria-expanded", String(open));
+  header.lastElementChild.textContent = open ? "收起 ↑" : "去处理 ↓";
+  const from = panel.offsetHeight;
+  for (const anim of panel.getAnimations()) anim.cancel();
+  panel.hidden = false;
+  panel.inert = !open;
+  if (!animate || reducedMotion.matches) {
+    panel.hidden = !open;
+    return;
+  }
+  const motion = panel.animate([
+    { maxHeight: from + "px", opacity: from ? 1 : 0 },
+    { maxHeight: open ? panel.scrollHeight + "px" : "0px", opacity: open ? 1 : 0 },
+  ], { duration: 250, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+  motion.onfinish = () => { panel.hidden = !open; };
+}
+
 function renderInbox(data) {
   const container = $("inbox-items");
+  const drafts = new Map();
+  for (const card of container.querySelectorAll("[data-review]")) {
+    drafts.set(card.dataset.review, Array.from(card.querySelectorAll("input,textarea"), (input) => input.value));
+  }
   container.replaceChildren();
+  reviewTargets.clear();
+  for (const [index, group] of data.task_groups.entries()) {
+    const section = el("section", null, "review-group");
+    stagger(section, index);
+    const header = el("button", null, "review-heading");
+    header.type = "button";
+    header.dataset.task = group.task_id;
+    const panel = el("div", null, "review-panel");
+    panel.id = "review-panel-" + index;
+    header.setAttribute("aria-controls", panel.id);
+    const info = el("span", null, "review-info");
+    info.append(el("strong", group.task_name), badge(group.task_state));
+    for (const host of group.target_hosts || []) info.append(el("span", host, "host-chip"));
+    const urgent = group.findings || [];
+    const uncertain = group.indeterminate_findings || [];
+    const writes = [...urgent, ...uncertain].filter(needsWriteReview).length;
+    header.append(info, el("span", `待处理 ${group.pending_count}`),
+      el("span", `写操作待审批 ${writes}`, writes ? "write-count" : ""), el("span"));
+    section.append(header, panel);
+    header.addEventListener("click", () => setGroupOpen(header, !openGroups.has(group.task_id)));
+    function partition(title, findings, hypotheses = [], intents = [], resumable = []) {
+      const size = findings.length + hypotheses.length + intents.length + resumable.length;
+      if (!size) return;
+      const list = el("div", null, "review-list");
+      panel.append(el("h3", `${title} · ${size}`), list);
+      renderReviewItems(list, { findings, unknown_hypotheses: hypotheses, unknown_intents: intents,
+        resumable_hypotheses: resumable });
+      for (const card of list.children) {
+        const key = card.dataset.review;
+        if (!key) continue;
+        for (const [i, field] of card.querySelectorAll("input,textarea").entries()) {
+          field.value = drafts.get(key)?.[i] || "";
+        }
+        reviewTargets.set(key, { card, header, task: group.task_name, title: card.querySelector("h3").textContent });
+      }
+    }
+    partition("急需你补充 / 裁决", urgent, group.unknown_hypotheses, group.unknown_intents);
+    partition("疑点待确认 / 写审批", uncertain, [], [], group.resumable_hypotheses);
+    setGroupOpen(header, openGroups.has(group.task_id), false);
+    container.append(section);
+  }
+  if (!container.children.length) empty(container, "所有任务已核对完毕，暂无待处理事项。");
+}
 
+function renderReviewItems(container, data) {
   for (const record of data.findings) {
     const card = el("article", null, "panel-card");
     const top = el("div", null, "card-top");
-    top.append(badge(record.status), el("span", `${label(record.vuln_class)} · ${shortId(record.task_id)}`, "mono-meta"));
+    card.dataset.review = findingKey(record);
+    card.tabIndex = -1;
+    top.append(badge(record.status), el("span", `${label(record.vuln_class)} · ${shortId(record.finding_id)}`, "mono-meta"));
     card.append(top, el("h3", readable(record.title), "detail-title"), el("p", record.target, "mono-id"));
     top.append(riskTag(record));
     appendBulletSection(card, "原因与建议", (record.reason_codes || []).map(reason));
     appendBulletSection(card, "待答问题", record.questions_for_human);
     appendBulletSection(card, "未验证边界", record.unverified_boundaries);
-    for (const ev of record.evidence_chain) {
+    for (const ev of record.evidence_chain || []) {
       const btn = el("button", null, "evidence-btn");
       btn.type = "button";
       btn.append(
@@ -543,7 +691,7 @@ function renderInbox(data) {
       btn.addEventListener("click", () => openSlice(record.task_id, ev.artifact_locator));
       card.append(btn);
     }
-    if (record.unverified_boundaries.some((v) => v.includes("STATE_MUTATING"))) {
+    if (record.hypothesis_id && needsWriteReview(record)) {
       const by = el("input");
       by.placeholder = "审批人";
       const reason = el("input");
@@ -558,7 +706,11 @@ function renderInbox(data) {
       card.append(by, reason, approve);
     }
     card.append(technical(record));
-    resolutionControls(card, record.task_id, record.finding_id, record.status === "NEEDS_HUMAN_INPUT");
+    if (record.status === "INDETERMINATE") {
+      card.append(el("p", "证据尚不充分，暂不能直接确认或排除。请先核对上方原因与待补材料。", "review-tip"));
+    } else {
+      resolutionControls(card, record.task_id, record.finding_id, record.status === "NEEDS_HUMAN_INPUT");
+    }
     container.append(card);
   }
 
@@ -591,6 +743,8 @@ function renderInbox(data) {
         }
       )
     );
+    card.dataset.review = `${item.task_id}:resume:${item.hypothesis_id}`;
+    card.tabIndex = -1;
     card.append(resumeBtn);
     container.append(card);
   }
@@ -604,13 +758,13 @@ function renderInbox(data) {
       el("h3", item.title || "执行结果不明，请先人工核对", "detail-title"),
       technical(item)
     );
+    card.dataset.review = `${item.task_id}:${item.node_id || item.intent_id}`;
+    card.tabIndex = -1;
     resolutionControls(card, item.task_id, item.node_id || item.intent_id, false);
     container.append(card);
   }
 
-  if (!container.children.length) {
-    empty(container, "收件箱已清空，暂无待人工补充或结果不明的记录。");
-  }
+
 }
 
 function renderEval(data) {
@@ -663,7 +817,7 @@ async function refresh() {
   const [overview, findings, inbox, evaluation, status, jobsData] = await Promise.all([
     api("/api/overview"),
     api("/api/findings"),
-    api("/api/inbox"),
+    api("/api/review/by-task"),
     api("/api/eval"),
     api("/api/status").catch(() => ({
       mode: "isolated",
@@ -676,12 +830,16 @@ async function refresh() {
   runtimeStatus = status;
   records = findings.findings;
   taskNames = new Map(overview.tasks.map((t) => [t.task_id, t.name]));
+  for (const [id, name] of Object.entries(findings.task_names || {})) taskNames.set(id, name);
+  for (const r of records) if (!taskNames.has(r.task_id)) taskNames.set(r.task_id, shortId(r.task_id));
+  syncTaskFilter();
   renderOverview(overview);
   renderJobsPanel(jobsData.jobs || []);
   renderFindings();
   renderInbox(inbox);
   renderEval(evaluation);
   updateCounts(overview, inbox, evaluation);
+  movePill(navigation);
   renderRuntimeAndSelectors(overview);
   await refreshSessions();
 }
@@ -756,6 +914,18 @@ function scheduleJobsAutoRefresh(jobs) {
   }, 2200);
 }
 
+function smoothProgress(bar, from, to, output) {
+  const start = performance.now();
+  function frame(now) {
+    const t = reducedMotion.matches ? 1 : Math.min(1, Math.max(0, (now - start) / 400));
+    bar.value = Math.round(from + (to - from) * (1 - (1 - t) ** 3));
+    output.textContent = bar.value + "%";
+    if (t < 1 && bar.isConnected) requestAnimationFrame(frame);
+  }
+  if (from === to || reducedMotion.matches) frame(start + 400);
+  else requestAnimationFrame(frame);
+}
+
 function renderJobsPanel(jobs) {
   scheduleJobsAutoRefresh(jobs);
   for (const [taskId, block] of taskProgress) {
@@ -765,6 +935,7 @@ function renderJobsPanel(jobs) {
   }
   const panel = $("jobs-panel");
   if (!panel) return;
+  const previous = new Map(Array.from(panel.querySelectorAll("article"), (card) => [card.querySelector("details").dataset.job, card.querySelector("progress").value]));
   const expanded = new Set(Array.from(panel.querySelectorAll("details[open]"), (node) => node.dataset.job));
   panel.replaceChildren();
   if (!jobs.length) {
@@ -773,6 +944,7 @@ function renderJobsPanel(jobs) {
   }
   for (const job of jobs) {
     const card = el("article", null, "panel-card job-card");
+    card.classList.toggle("working", isActive(job));
     const top = el("div", null, "card-top");
     top.append(
       el("strong", `${label(job.kind, "后台作业")} · ${taskNames.get(job.task_id) || shortId(job.task_id)}`),
@@ -783,8 +955,11 @@ function renderJobsPanel(jobs) {
     bar.max = 100;
     bar.value = job.progress || 0;
     bar.setAttribute("aria-label", "作业进度");
-    const msg = [`${stageText(job)} · ${bar.value}%`, formatJobResultSummary(job.result || job.summary)].filter(Boolean).join("\n");
-    const msgNode = el("p", msg, "chat-text");
+    const percent = el("span", null, "job-percent");
+    smoothProgress(bar, previous.get(job.job_id) ?? bar.value, bar.value, percent);
+    const msg = [stageText(job), formatJobResultSummary(job.result || job.summary)].filter(Boolean).join("\n");
+    const msgNode = el("p", null, "chat-text");
+    msgNode.append(percent, " · ", msg);
     const row = el("div", null, "actions");
     if (job.status === "QUEUED" || job.status === "RUNNING") {
       const cancelBtn = el("button", "取消作业", "btn btn-sm");
@@ -1142,11 +1317,13 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
   function paint(cur, warning = "") {
     statusBadge.textContent = label(cur.status);
     statusBadge.className = "badge " + cur.status;
-    bar.value = cur.progress ?? 0;
+    card.classList.toggle("working", isActive(cur));
+    const percent = el("span", null, "job-percent");
+    smoothProgress(bar, bar.value, cur.progress ?? 0, percent);
     if (isActive(cur) && cur.stage && !["queued", "running"].includes(cur.stage)) {
       stages.set(cur.stage, stageText(cur));
     }
-    msgNode.textContent = `${bar.value}% · ${stageText(cur)} ${warning}`;
+    msgNode.replaceChildren(percent, ` · ${stageText(cur)} ${warning}`);
     const lines = Array.from(stages, ([key, name], i) => {
       const active = isActive(cur) && key === cur.stage;
       return `第 ${i + 1} 步：${active ? name : name.replace(/^正在|…$/g, "")}`;
@@ -1198,6 +1375,7 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
     if (state.status === "rejected") {
       if ([403, 404].includes(state.reason.status)) {
         msgNode.textContent = state.reason.message;
+        card.classList.remove("working");
         statusBadge.textContent = "跟踪已停止";
         cancelBtn.hidden = true;
         return;
@@ -1444,9 +1622,7 @@ async function sendChatMessage(rawText) {
 
 async function openAgentTrace(button, taskId) {
   const request = ++sliceRequest;
-  previousFocus = document.activeElement;
-  $("drawer").hidden = false;
-  $("drawer").focus();
+  showDrawer();
   $("slice-locator").textContent = `分析记录 · ${taskNames.get(taskId) || shortId(taskId)}`;
   $("slice-meta").textContent = "加载中…";
   $("slice-text").textContent = "正在读取自主规划推理流水…";
@@ -1476,9 +1652,7 @@ async function openAgentTrace(button, taskId) {
 
 async function openSlice(taskId, locator) {
   const request = ++sliceRequest;
-  previousFocus = document.activeElement;
-  $("drawer").hidden = false;
-  $("drawer").focus();
+  showDrawer();
   $("slice-locator").textContent = locator;
   $("slice-text").textContent = "加载中…";
   $("slice-meta").textContent = "";
@@ -1507,10 +1681,132 @@ async function openSlice(taskId, locator) {
   }
 }
 
-function closeDrawer() {
+// Native modal focus management keeps the workspace inert while inspecting evidence.
+const drawer = $("drawer");
+function showDrawer() {
+  previousFocus = document.activeElement;
+  drawer.classList.remove("leaving");
+  drawer.showModal();
+  drawer.scrollTop = 0;
+  $("close-drawer").focus();
+}
+
+async function closeDrawer() {
+  if (!drawer.open || drawer.classList.contains("leaving")) return;
   ++sliceRequest;
-  $("drawer").hidden = true;
-  previousFocus?.focus();
+  drawer.classList.add("leaving");
+  await Promise.allSettled(drawer.getAnimations().map((animation) => animation.finished));
+  drawer.close();
+  drawer.classList.remove("leaving");
+  previousFocus?.focus({ preventScroll: true });
+}
+
+drawer.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  closeDrawer();
+});
+
+const palette = $("command-palette");
+const query = $("command-query");
+const commandList = $("command-list");
+let matches = [];
+let commandIndex = 0;
+
+function locateCard(card) {
+  if (!card?.isConnected) return notice("列表已更新，请重新搜索。", true);
+  card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: "center", behavior: reducedMotion.matches ? "instant" : "smooth" });
+}
+
+function commands() {
+  const actions = [
+    { title: "新建对话", kind: "操作", run: () => $("new-session").click() },
+    ...Array.from(navigation.querySelectorAll("button"), (button) => ({
+      title: button.firstElementChild.textContent, kind: "视图", run: () => button.click(),
+    })),
+    { title: "运行 7 场景本地靶场", kind: "本地", run: () => {
+      switchView("evaluation");
+      $("run-range").click();
+    } },
+  ];
+  for (const [id] of taskProgress) {
+    actions.push({ title: taskNames.get(id), kind: "任务", keywords: id, run: () => {
+      switchView("overview");
+      locateCard(taskProgress.get(id)?.parentElement);
+    } });
+  }
+  for (const [key, item] of reviewTargets) {
+    actions.push({ title: item.title, kind: "待审", subtitle: item.task, keywords: key, run: () => {
+      const target = reviewTargets.get(key);
+      if (!target) return notice("该记录已不在待审列表。");
+      switchView("inbox");
+      setGroupOpen(target.header, true, false);
+      locateCard(target.card);
+    } });
+  }
+  return actions;
+}
+
+function selectCommand(index) {
+  if (!matches.length) return;
+  const options = commandList.children;
+  options[commandIndex]?.setAttribute("aria-selected", "false");
+  commandIndex = (index + matches.length) % matches.length;
+  const selected = options[commandIndex];
+  selected.setAttribute("aria-selected", "true");
+  query.setAttribute("aria-activedescendant", selected.id);
+  selected.scrollIntoView({ block: "nearest" });
+}
+
+function renderCommands() {
+  const terms = query.value.trim().toLowerCase().split(/\s+/);
+  matches = commands().filter((item) => {
+    const words = [item.kind, item.title, item.subtitle, item.keywords].join(" ").toLowerCase();
+    return terms.every((word) => words.includes(word));
+  });
+  commandList.replaceChildren();
+  query.removeAttribute("aria-activedescendant");
+  if (!matches.length) return empty(commandList, "未找到匹配项，试试任务名或结论编号。");
+  for (const [i, item] of matches.entries()) {
+    const row = el("div", null, "command-option");
+    row.id = "command-" + i;
+    row.setAttribute("role", "option");
+    const text = el("span", item.title);
+    if (item.subtitle) text.append(el("small", item.subtitle));
+    row.append(el("small", item.kind), text, el("kbd", "↵"));
+    row.addEventListener("click", () => executeCommand(i));
+    commandList.append(row);
+  }
+  selectCommand(0);
+}
+
+function executeCommand(index) {
+  const item = matches[index];
+  if (!item) return;
+  palette.close();
+  item.run();
+}
+
+function togglePalette() {
+  if (palette.open) return palette.close();
+  query.value = "";
+  palette.showModal();
+  renderCommands();
+  query.focus();
+}
+
+if (/Mac|iPhone|iPad/.test(navigator.platform)) $("command-key").textContent = "⌘ K";
+$("open-command").addEventListener("click", togglePalette);
+query.addEventListener("input", renderCommands);
+for (const modal of [drawer, palette]) {
+  modal.addEventListener("click", (event) => {
+    if (event.target !== modal) return;
+    const box = modal.getBoundingClientRect();
+    if (event.clientX >= box.left && event.clientX <= box.right &&
+        event.clientY >= box.top && event.clientY <= box.bottom) return;
+    if (modal === drawer) closeDrawer();
+    else palette.close();
+  });
 }
 
 function stepFindingSelection(delta) {
@@ -1519,7 +1815,7 @@ function stepFindingSelection(delta) {
   const idx = visible.findIndex((r) => findingKey(r) === selectedFindingKey);
   const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(visible.length - 1, idx + delta));
   selectedFindingKey = findingKey(visible[nextIdx]);
-  renderFindings();
+  renderFindings(false);
   const activeItem = $("finding-cards").querySelector(".finding-item.selected");
   if (activeItem && typeof activeItem.scrollIntoView === "function") {
     activeItem.scrollIntoView({ block: "nearest" });
@@ -1529,11 +1825,17 @@ function stepFindingSelection(delta) {
 $("close-drawer").addEventListener("click", closeDrawer);
 
 document.addEventListener("keydown", (e) => {
-  if (!$("drawer").hidden) {
-    if (e.key === "Escape") closeDrawer();
-    if (e.key === "Tab") {
+  if (e.isComposing || drawer.open) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    if (!e.repeat) togglePalette();
+    return;
+  }
+  if (palette.open) {
+    if (["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) {
       e.preventDefault();
-      $("close-drawer").focus();
+      if (e.key === "Enter") executeCommand(commandIndex);
+      else selectCommand(commandIndex + (e.key === "ArrowDown" ? 1 : -1));
     }
     return;
   }

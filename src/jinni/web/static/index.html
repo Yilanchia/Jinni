@@ -54,7 +54,6 @@
     <header class="topbar">
       <div class="topbar-left">
         <h1 id="view-title">智能体对话</h1>
-        <span id="notice" role="status" aria-live="polite"></span>
       </div>
       <div class="chat-toolbar">
         <select id="chat-task-select" class="search-input" aria-label="对话关联任务"></select>
@@ -62,6 +61,7 @@
         <span id="chat-mode-pill" class="code-chip">离线模式</span>
       </div>
       <div class="topbar-right">
+        <button id="open-command" class="btn" type="button" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k" aria-label="打开命令面板"><span>命令</span><kbd id="command-key">Ctrl K</kbd></button>
         <button id="refresh" class="btn">刷新</button>
       </div>
     </header>
@@ -112,6 +112,7 @@
 
       <section id="findings" class="view" hidden>
         <div class="findings-toolbar">
+          <select id="finding-task" class="search-input" aria-label="按任务筛选结论"><option value="">全部任务</option></select>
           <div id="filters" class="filters" role="group" aria-label="结论状态筛选"></div>
           <input id="finding-search" class="search-input" type="search" placeholder="搜索标题、接口或原因…" aria-label="过滤结论">
         </div>
@@ -123,8 +124,8 @@
 
       <section id="inbox" class="view" hidden>
         <div class="section-head">
-          <h2>人工补充与异常挂起队列</h2>
-          <span class="mono-meta">待补充信息或核对执行结果</span>
+          <h2>按任务处理</h2>
+          <span id="review-summary" class="mono-meta"></span>
         </div>
         <div id="inbox-items" class="inbox-list"></div>
       </section>
@@ -251,7 +252,13 @@
     </main>
   </div>
 
-  <aside id="drawer" class="drawer" hidden aria-label="L2 证据溯源" role="dialog" aria-modal="true" tabindex="-1">
+  <div id="notice" role="status" aria-live="polite" aria-atomic="true"></div>
+  <dialog id="command-palette" aria-label="命令面板">
+    <input id="command-query" role="combobox" aria-controls="command-list" aria-expanded="true" aria-autocomplete="list" aria-label="搜索命令、任务或待审结论" placeholder="搜索命令、任务或待审结论…" autocomplete="off" autofocus>
+    <div id="command-list" role="listbox" aria-label="可用命令"></div>
+    <footer><span>↑ ↓ 选择</span><span>Enter 执行</span><span>Esc 关闭</span></footer>
+  </dialog>
+  <dialog id="drawer" class="drawer" aria-label="L2 证据溯源">
     <div class="drawer-head">
       <h2>L2 原始切片溯源</h2>
       <button id="close-drawer" class="btn btn-sm" aria-label="关闭溯源抽屉">Esc / 关闭</button>
@@ -259,6 +266,6 @@
     <div id="slice-locator" class="locator"></div>
     <div id="slice-meta" class="slice-meta"></div>
     <pre id="slice-text"></pre>
-  </aside>
+  </dialog>
 </body>
 </html>
