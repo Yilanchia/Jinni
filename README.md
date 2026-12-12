@@ -22,7 +22,7 @@ Jinni 是一个离线优先的 Python 项目：将 HAR 或本地靶场观测转�
 Windows PowerShell 中进入项目目录后执行：
 
 ```powershell
-cd D:\jinni
+cd Jinni
 $env:UV_LINK_MODE="copy"
 uv sync --python 3.12
 ```

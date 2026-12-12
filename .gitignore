@@ -10,3 +10,11 @@ vault/
 deploy/
 webhooks.toml
 jinni.toml
+_review/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.key
+
