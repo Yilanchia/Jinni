@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from jinni.common.errors import JinniError
-from jinni.contracts.enums import VulnClass
+from jinni.contracts.enums import FindingStatus, VulnClass
 from jinni.contracts.finding import FindingRecord
 
 _CREDENTIAL_LEAK_RE = re.compile(
@@ -127,6 +127,71 @@ _REMEDIATION_BY_CLASS: dict[VulnClass, tuple[str, ...]] = {
 }
 
 
+_SEVERITY_BY_CLASS: dict[VulnClass, str] = {
+    VulnClass.BOLA: "高危（High）",
+    VulnClass.BFLA: "高危 / 严重（High / Critical）",
+    VulnClass.UNAUTH: "中高危（Medium / High）",
+}
+
+_IMPACT_BY_CLASS: dict[VulnClass, str] = {
+    VulnClass.BOLA: (
+        "已认证的普通账号可通过替换路径或参数中的对象标识，越权访问或读取其他用户/租户的受保护数据，"
+        "导致跨账号敏感信息横向泄露。"
+    ),
+    VulnClass.BFLA: (
+        "低权限或普通功能主体可直接调用管理端或敏感功能接口，绕过角色权限隔离，"
+        "可能影响平台管理安全或核心业务边界。"
+    ),
+    VulnClass.UNAUTH: (
+        "受保护接口或管理/诊断端点在未携带有效会话凭据时仍返回有效业务或内部响应，"
+        "存在未授权数据读取或状态暴露风险。"
+    ),
+}
+
+
+def _reproduction_steps(rec: FindingRecord) -> list[str]:
+    if rec.vuln_class is VulnClass.BOLA:
+        return [
+            (
+                "1. 使用授权基线账号 `<VAULT_PRINCIPAL_A>` 正常访问其自有资源，"
+                "记录目标对象 ID 与基线响应字段。"
+            ),
+            (
+                "2. 使用另一合法授权低权限/同级账号 `<VAULT_PRINCIPAL_B>`"
+                "（仅替换认证头 `<REDACTED_TOKEN>`），向相同端点 "
+                f"`{rec.target}` 发起只读请求（对象 ID 指向 `<VAULT_PRINCIPAL_A>` 的测试资源）。"
+            ),
+            (
+                "3. 对比两次响应：`<VAULT_PRINCIPAL_B>` 未被拒绝（如仍返回 `200 OK`）"
+                "且响应体包含本应仅属于 `<VAULT_PRINCIPAL_A>` 的业务字段或归属数据，"
+                "即可确认对象级越权。"
+            ),
+        ]
+    if rec.vuln_class is VulnClass.BFLA:
+        return [
+            (
+                "1. 使用高权限/管理员授权账号 `<VAULT_PRINCIPAL_A>` 请求目标端点，"
+                "确认功能行为与正常权限边界。"
+            ),
+            (
+                "2. 使用无管理权限的普通授权账号 `<VAULT_PRINCIPAL_B>`"
+                f"（使用 `<REDACTED_TOKEN>`）请求同一管理/敏感端点 `{rec.target}`。"
+            ),
+            (
+                "3. 观察响应状态码与业务数据：未返回 `401/403` 且成功触发受限功能"
+                "或返回管理视图数据，即可确认功能级越权。"
+            ),
+        ]
+    return [
+        "1. 在不携带任何 `Cookie` 或 `Authorization` 会话凭据（匿名状态）下，直接请求目标端点。",
+        f"2. 对照下方的脱敏请求命令向 `{rec.target}` 发起校验请求。",
+        (
+            "3. 若服务未返回 `401/403` 认证拦截响应而直接输出有效业务或内部信息，"
+            "即可确认未授权访问风险。"
+        ),
+    ]
+
+
 def _sanitized_curl(target: str) -> str:
     parts = target.strip().split(None, 2)
     if len(parts) == 3 and parts[0].isalpha():
@@ -148,6 +213,9 @@ def render_src_report(
     """渲染可直接用于 SRC 提交的脱敏 Markdown 漏洞报告（导出前强制凭据扫描）。"""
     rec = FindingRecord.model_validate(record.model_dump())
     reasons = ", ".join(r.value for r in rec.reason_codes) or "NONE"
+    severity = _SEVERITY_BY_CLASS.get(rec.vuln_class, "中危（Medium）")
+    impact = _IMPACT_BY_CLASS.get(rec.vuln_class, rec.reasoning_summary)
+    steps = _reproduction_steps(rec)
     lines: list[str] = [
         f"# [{rec.status.value}] {rec.title}",
         "",
@@ -156,15 +224,19 @@ def render_src_report(
         f"- **任务名称**: {task_name or 'N/A'}",
         f"- **结论编号**: `{rec.finding_id}`",
         f"- **风险类别**: `{rec.vuln_class.value}`",
+        f"- **建议严重级别**: {severity}",
         f"- **当前状态**: `{rec.status.value}`",
         f"- **影响端点**: `{rec.target}`",
         f"- **裁决依据码**: `{reasons}`",
+        f"- **业务影响评估**: {impact}",
         "",
         "## 2. 判定摘要",
         "",
         rec.reasoning_summary,
         "",
         "## 3. 脱敏复现步骤（请手动填入授权测试账号凭据）",
+        "",
+        *steps,
         "",
         "```bash",
         _sanitized_curl(rec.target),
@@ -207,6 +279,47 @@ def render_src_report(
             "",
         ]
     )
+    out = "\n".join(lines)
+    assert_no_credentials(out, canaries=canaries)
+    return out
+
+
+def render_task_src_bundle(
+    records: Sequence[FindingRecord],
+    *,
+    task_name: str = "",
+    canaries: Iterable[str] = (),
+) -> str:
+    """将同一任务下的多条漏洞结论汇总导出为脱敏 SRC 提交报告包。"""
+    validated = validate_records(records)
+    confirmed_count = sum(1 for r in validated if r.status is FindingStatus.CONFIRMED)
+    review_statuses = (
+        FindingStatus.NEEDS_HUMAN_INPUT,
+        FindingStatus.UNKNOWN,
+        FindingStatus.INDETERMINATE,
+    )
+    review_count = sum(1 for r in validated if r.status in review_statuses)
+    lines: list[str] = [
+        f"# SRC 任务安全审计报告：{task_name or '未命名任务'}",
+        "",
+        "## 任务结论总览",
+        "",
+        f"- **任务名称**: {task_name or 'N/A'}",
+        f"- **导出结论总数**: {len(validated)}",
+        f"- **已确认漏洞（CONFIRMED）**: {confirmed_count}",
+        f"- **待人审/未确定（REVIEW/INDETERMINATE）**: {review_count}",
+        "",
+    ]
+    if not validated:
+        lines.extend(["_当前条件下暂无可导出的漏洞结论记录。_", ""])
+        out = "\n".join(lines)
+        assert_no_credentials(out, canaries=canaries)
+        return out
+
+    for idx, rec in enumerate(validated, start=1):
+        lines.extend(["---", "", f"<!-- Finding #{idx} -->", ""])
+        lines.append(render_src_report(rec, task_name=task_name, canaries=canaries))
+
     out = "\n".join(lines)
     assert_no_credentials(out, canaries=canaries)
     return out

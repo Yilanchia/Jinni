@@ -80,8 +80,11 @@ from jinni.packs.webapi.passive_checks import (
 )
 from jinni.packs.webapi.principals import PrincipalsConfig
 from jinni.packs.webapi.site_recon import (
+    DEFAULT_MANIFEST_PATHS,
     DEFAULT_RECON_PATHS,
     extract_from_html,
+    extract_js_chunk_refs,
+    extract_manifest_js_paths,
     extract_paths_from_robots,
     extract_paths_from_sitemap,
     normalize_target_url,
@@ -1696,17 +1699,17 @@ def run_site_auto_recon(
     egress: EgressPort,
     scheme: str = "https",
     canaries: Sequence[str] = (),
-    max_requests: int = 12,
+    max_requests: int = 20,
     on_progress: Callable[[str, int, str], None] | None = None,
     check_cancelled: Callable[[], None] | None = None,
 ) -> dict[str, int]:
-    """建项后域内受控只读轻量发现：首页 / robots / sitemap / OpenAPI / JS 路由自动入图。"""
+    """域内受控只读轻量发现：首页 / robots / sitemap / OpenAPI / Manifest / Chunk 自动入图。"""
     db = Path(db_path)
     cas = Cas(cas_dir)
     clock = SystemClock()
     idgen = UlidIdGen(clock)
     origin = f"{scheme}://{target_host}"
-    cap = max(1, min(16, int(max_requests)))
+    cap = max(1, min(24, int(max_requests)))
     all_canaries = tuple(dict.fromkeys(s for s in canaries if s))
 
     toolbox = WebApiToolbox(
@@ -1725,8 +1728,15 @@ def run_site_auto_recon(
     discovered_paths: list[str] = []
     script_paths: list[str] = []
     seen_scripts: set[str] = set()
+    chunk_queue: list[str] = []
+    seen_chunks: set[str] = set()
     batches = []
     last_art_id: str | None = None
+
+    def _enqueue_chunk(path: str) -> None:
+        if path not in seen_scripts and path not in seen_chunks:
+            seen_chunks.add(path)
+            chunk_queue.append(path)
 
     for idx, path in enumerate(DEFAULT_RECON_PATHS):
         if requests_sent >= cap:
@@ -1776,12 +1786,35 @@ def run_site_auto_recon(
             continue
 
         if "<" in head:
-            scripts, links = extract_from_html(body, origin=origin, scope=scope, max_scripts=4)
+            scripts, links = extract_from_html(body, origin=origin, scope=scope, max_scripts=8)
             for sp in scripts:
                 if sp not in seen_scripts:
                     seen_scripts.add(sp)
                     script_paths.append(sp)
             discovered_paths.extend(links)
+
+    for m_idx, m_path in enumerate(DEFAULT_MANIFEST_PATHS):
+        if requests_sent >= cap:
+            break
+        if check_cancelled is not None:
+            check_cancelled()
+        rcp, art_id, err = toolbox._execute_readonly_http(
+            method="GET",
+            url=f"{origin}{m_path}",
+            principal="anon",
+            slot=f"auto_recon_manifest_{m_idx}",
+        )
+        if err is not None or rcp is None:
+            continue
+        requests_sent += 1
+        if art_id:
+            last_art_id = art_id
+        if rcp.outcome is not Outcome.OK or rcp.status_code is None or rcp.status_code >= 400:
+            continue
+        m_body = _load_body_from_cas(cas, rcp)
+        if m_body and m_body.lstrip().startswith(("{", "[")):
+            for mp in extract_manifest_js_paths(m_body, origin=origin, scope=scope, max_scripts=8):
+                _enqueue_chunk(mp)
 
     scripts_scanned = 0
     for sp in script_paths[:4]:
@@ -1809,6 +1842,43 @@ def run_site_auto_recon(
                 js_batch = parse_js_text(js_body, origin=origin, scope=scope)
                 if js_batch.nodes:
                     batches.append(js_batch)
+            for cref in extract_js_chunk_refs(
+                js_body, origin=origin, scope=scope, base_script_path=sp, max_chunks=8
+            ):
+                _enqueue_chunk(cref)
+
+    # 首页超出前 4 个的脚本（含 modulepreload）也补入二级队列
+    for extra_sp in script_paths[4:]:
+        if extra_sp not in seen_chunks:
+            seen_chunks.add(extra_sp)
+            chunk_queue.append(extra_sp)
+
+    chunks_scanned = 0
+    for cp in chunk_queue[:8]:
+        if requests_sent >= cap:
+            break
+        if check_cancelled is not None:
+            check_cancelled()
+        rcp, art_id, err = toolbox._execute_readonly_http(
+            method="GET",
+            url=f"{origin}{cp}",
+            principal="anon",
+            slot=f"auto_recon_chunk_{chunks_scanned}",
+        )
+        if err is not None or rcp is None:
+            continue
+        requests_sent += 1
+        chunks_scanned += 1
+        if art_id:
+            last_art_id = art_id
+        if rcp.outcome is not Outcome.OK or rcp.status_code is None or rcp.status_code >= 400:
+            continue
+        chunk_body = _load_body_from_cas(cas, rcp)
+        if chunk_body:
+            with contextlib.suppress(ValueError):
+                chunk_batch = parse_js_text(chunk_body, origin=origin, scope=scope)
+                if chunk_batch.nodes:
+                    batches.append(chunk_batch)
 
     if discovered_paths:
         with contextlib.suppress(ValueError):
@@ -1832,6 +1902,7 @@ def run_site_auto_recon(
         "requests_sent": requests_sent,
         "endpoints_discovered": endpoints_discovered,
         "scripts_scanned": scripts_scanned,
+        "chunks_scanned": chunks_scanned,
     }
 
 

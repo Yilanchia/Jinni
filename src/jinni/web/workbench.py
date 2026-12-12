@@ -24,7 +24,7 @@ from jinni.common.config import RuntimeConfig
 from jinni.common.errors import JinniError
 from jinni.common.idgen import UlidIdGen
 from jinni.contracts.artifact import MAX_SPAN_LINES, Artifact, SpanRef
-from jinni.contracts.enums import ArtifactKind, Trust
+from jinni.contracts.enums import ArtifactKind, FindingStatus, Trust
 from jinni.contracts.finding import FindingRecord
 from jinni.contracts.ledger import BudgetLimits
 from jinni.eval.harness import run_eval
@@ -70,6 +70,7 @@ from jinni.report.render import (
     assert_no_credentials,
     render_json,
     render_src_report,
+    render_task_src_bundle,
 )
 from jinni.web.chat import handle_chat_turn
 from jinni.web.demo import import_har, seed_demo
@@ -463,6 +464,46 @@ def create_app(
                 "finding_id": finding_id,
                 "format": format,
                 "filename": f"jinni-{finding_id}.{format}",
+                "content": content,
+            }
+        )
+
+    @app.get("/api/tasks/{task_id}/export")
+    def export_task_report(
+        task_id: str,
+        format: str = Query(default="md"),
+        only_confirmed: bool = Query(default=False),
+    ) -> Response:
+        if format not in ("md", "json"):
+            raise HTTPException(400, "Export format must be md or json")
+        task_row = read_one(db, "SELECT name FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        task_name = str(task_row["name"])
+        rows = read_all(
+            db,
+            "SELECT record_json FROM findings WHERE task_id=? ORDER BY finding_id",
+            (task_id,),
+        )
+        records = [FindingRecord.model_validate_json(str(r["record_json"])) for r in rows]
+        if only_confirmed:
+            records = [r for r in records if r.status is FindingStatus.CONFIRMED]
+        try:
+            if format == "md":
+                content = render_task_src_bundle(
+                    records, task_name=task_name, canaries=secrets
+                )
+            else:
+                content = render_json(records, canaries=secrets)
+        except CredentialLeakError:
+            return checked({"detail": "Output blocked by credential check"}, 500)
+        return checked(
+            {
+                "task_id": task_id,
+                "format": format,
+                "only_confirmed": only_confirmed,
+                "count": len(records),
+                "filename": f"jinni-task-{task_id}.{format}",
                 "content": content,
             }
         )
