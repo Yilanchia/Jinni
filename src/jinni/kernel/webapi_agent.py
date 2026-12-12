@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import re
@@ -66,6 +67,13 @@ from jinni.packs.webapi.fingerprint import BaselineSample, build_host_baseline
 from jinni.packs.webapi.har import ScopeConfig
 from jinni.packs.webapi.js_extract import parse_js_text
 from jinni.packs.webapi.openapi import OpenApiError, parse_openapi_text
+from jinni.packs.webapi.passive_checks import (
+    AuditFinding,
+    audit_cors_headers,
+    audit_readonly_exposure,
+    audit_redirect_location,
+    sanitize_custom_headers,
+)
 from jinni.packs.webapi.principals import PrincipalsConfig
 from jinni.packs.webapi.site_recon import (
     DEFAULT_RECON_PATHS,
@@ -85,6 +93,7 @@ _ALLOWED_WEBAPI_ACTIONS: frozenset[str] = frozenset(
         "list_principals",
         "probe_readonly",
         "probe_url",
+        "run_security_checks",
         "propose_hypothesis",
         "verify_hypothesis",
         "record_coverage",
@@ -137,21 +146,27 @@ _WEBAPI_AGENT_SYSTEM_PROMPT = (
     '"path_params": {"<参数名>": "<值>"}, "query_params": {"<键>": "<值>"}}\n'
     '6. "probe_url": {"path": "<域内路径如 /api/v2/admin/users/1 或完整同域URL>", '
     '"principal": "<主体名，默认 anon>", "method": "GET"|"HEAD"|"OPTIONS", '
-    '"query_params": {"<键>": "<值>"}, "host": "<可选同Scope主机>"}\n'
+    '"query_params": {"<键>": "<值>"}, '
+    '"headers": {"origin|accept|x-requested-with|x-api-version": "<安全只读头>"}, '
+    '"host": "<可选同Scope主机>"}\n'
     "（自由只读探索工具：验证推理出的新路径、相邻接口、版本回退、隐藏路由与 CORS/鉴权头；"
     "响应自带 headers 与 discovered_hints 线索，命中非 404 自动入图并返回 node_id）\n"
-    '7. "propose_hypothesis": {"endpoint_node_id": "<node_id>", '
+    '7. "run_security_checks": {"checks": ["cors", "redirect", "exposure"], '
+    '"target_path": "<可选基准路径，默认 />", "principal": "<主体名，默认 anon>"}\n'
+    "（专项只读实证器：自动检测 Origin 凭据反射跨域、外部 3xx 重定向、"
+    "GraphQL 内省 / OpenAPI / Actuator / .git/.env 配置暴露，并经 Soft-404 基线过滤误报）\n"
+    '8. "propose_hypothesis": {"endpoint_node_id": "<node_id>", '
     '"vuln_class": "BOLA"|"BFLA"|"UNAUTH", "title": "<简洁中文标题>", '
     '"rationale": "<结合探针或灰盒线索的依据>", "risk": "READ_ONLY"|"STATE_MUTATING", '
     '"sample_id": "<可选>", "sensitive_fields": ["/tax_id"], "write_payload_hint": {}}\n'
-    '8. "verify_hypothesis": {"hypothesis_id": "<hyp_id>"} '
+    '9. "verify_hypothesis": {"hypothesis_id": "<hyp_id>"} '
     "（调度独立 Verifier 执行四点差分回放实证并返回真实 Verdict；"
     "STATE_MUTATING 写端点将被保守拒绝发包并转 INDETERMINATE）\n"
-    '9. "record_coverage": {"asset_key": "<端点 canonical_key>", "tried": "<尝试摘要>", '
+    '10. "record_coverage": {"asset_key": "<端点 canonical_key>", "tried": "<尝试摘要>", '
     '"result": "observed"|"lead"|"verified"|"none"|"skip"|"blocked"|"error", '
     '"evidence_ref": "<可选>", "note": "<可选>"}\n'
-    '10. "get_coverage": {"asset_filter": "<可选过滤>", "limit": 30}\n'
-    '11. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
+    '11. "get_coverage": {"asset_filter": "<可选过滤>", "limit": 30}\n'
+    '12. "finish": {"summary": "<全局中文策略总结>", "next_steps": ["<下一步建议>"]}\n\n'
     "自主深度思考与止损纪律：\n"
     "- 放开多路径推理：结合重点方向、CORS/WWW-Authenticate/CSP 安全头、响应报错与 "
     "discovered_hints 关联线索做跨接口推理；支持单轮用 actions 并行对比多主体或并行探测多线索。\n"
@@ -670,6 +685,7 @@ class WebApiToolbox:
         principal: str = "anon",
         method: str = "GET",
         query_params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         host: str = "",
     ) -> dict[str, Any]:
         """域内自由只读探索工具：验证推理路径并在命中时自动沉淀进 EKG 图谱。"""
@@ -696,6 +712,12 @@ class WebApiToolbox:
                     '写操作端点请先入图后调用 propose_hypothesis(..., risk="STATE_MUTATING")。'
                 )
             }
+
+        try:
+            safe_headers = sanitize_custom_headers(headers)
+        except ValueError as exc:
+            return {"error": f"FORBIDDEN_HEADER: {exc}"}
+        self._scan(safe_headers)
 
         clean_prin = str(principal or "anon").strip().lower()
         if clean_prin not in self._allowed_principals:
@@ -759,6 +781,7 @@ class WebApiToolbox:
             url=url,
             principal=clean_prin,
             slot="autonomous_freeform_probe",
+            headers=safe_headers,
         )
         if err is not None or exec_rcp is None:
             return {"error": err or "BUDGET_EXHAUSTED: 任务 HTTP 预算已耗尽"}
@@ -805,6 +828,183 @@ class WebApiToolbox:
                 "discovered_canonical_key": discovered_key,
             },
         )
+
+    def run_security_checks(
+        self,
+        *,
+        checks: Sequence[str] | None = None,
+        target_path: str = "/",
+        principal: str = "anon",
+        host: str = "",
+    ) -> dict[str, Any]:
+        """执行 CORS 凭据反射、开放重定向与只读配置/GraphQL 内省专项实证套件。"""
+        if self._egress is None:
+            return {
+                "error": (
+                    "EGRESS_UNAVAILABLE: 当前未配置出站网关（gateway_url），无法执行专项实证。"
+                )
+            }
+        clean_prin = str(principal or "anon").strip().lower()
+        if clean_prin not in self._allowed_principals:
+            raise ValueError(
+                f"principal {clean_prin!r} not in allowed list {sorted(self._allowed_principals)}"
+            )
+
+        selected = (
+            [str(c).strip().lower() for c in checks if str(c).strip()]
+            if checks
+            else ["cors", "redirect", "exposure"]
+        )
+        valid_checks = [c for c in dict.fromkeys(selected) if c in ("cors", "redirect", "exposure")]
+        if not valid_checks:
+            return {"error": "INVALID_CHECKS: checks 仅支持 cors / redirect / exposure"}
+
+        if host and host.strip():
+            try:
+                _, eff_host, exp_port = normalize_target_url(host)
+            except ValueError as exc:
+                return {"error": f"OUT_OF_SCOPE: 非法主机地址（{exc}）。"}
+        else:
+            eff_host = self._default_target_host()
+            _, eff_host, exp_port = normalize_target_url(f"{self._scheme}://{eff_host}")
+
+        hostname = (
+            eff_host.rsplit(":", 1)[0]
+            if ":" in eff_host and not eff_host.endswith("]")
+            else eff_host
+        ).strip("[]")
+        eff_port = exp_port or (443 if self._scheme == "https" else 80)
+        if not self._scope.is_host_allowed(hostname, eff_port):
+            return {"error": f"OUT_OF_SCOPE: 目标 {eff_host} 不在当前授权 Scope 内，已拦截。"}
+
+        raw_path = str(target_path or "/").strip().split("?", 1)[0] or "/"
+        if not raw_path.startswith("/") or ".." in raw_path.split("/"):
+            raw_path = "/"
+        origin = f"{self._scheme}://{eff_host}"
+        base_url = f"{origin}{raw_path}"
+
+        findings: list[AuditFinding] = []
+        probes_used = 0
+        checks_run: list[str] = []
+
+        if "cors" in valid_checks and self._probes_sent < self._max_probes:
+            checks_run.append("cors")
+            test_origin = "https://jinni-cors-check.invalid"
+            rcp, _, err = self._execute_readonly_http(
+                method="GET",
+                url=base_url,
+                principal=clean_prin,
+                slot="sec_check_cors",
+                headers={"origin": test_origin},
+            )
+            if err is None and rcp is not None:
+                self._probes_sent += 1
+                probes_used += 1
+                if rcp.outcome is Outcome.OK:
+                    f = audit_cors_headers(
+                        test_origin, rcp.response_headers_sanitized, target_url=base_url
+                    )
+                    if f is not None:
+                        findings.append(f)
+
+        if "redirect" in valid_checks and self._probes_sent < self._max_probes:
+            checks_run.append("redirect")
+            probe_dom = "jinni-redirect-check.invalid"
+            sep = "&" if "?" in base_url else "?"
+            redir_url = f"{base_url}{sep}" + urlencode({"next": f"https://{probe_dom}/"})
+            rcp, _, err = self._execute_readonly_http(
+                method="GET",
+                url=redir_url,
+                principal=clean_prin,
+                slot="sec_check_redirect",
+            )
+            if err is None and rcp is not None:
+                self._probes_sent += 1
+                probes_used += 1
+                if rcp.outcome is Outcome.OK and rcp.status_code is not None:
+                    f = audit_redirect_location(
+                        probe_dom,
+                        rcp.status_code,
+                        rcp.response_headers_sanitized,
+                        target_url=redir_url,
+                    )
+                    if f is not None:
+                        findings.append(f)
+
+        if "exposure" in valid_checks and self._probes_sent < self._max_probes:
+            checks_run.append("exposure")
+            self._ensure_host_baseline(eff_host)
+            hb = load_host_baseline(self._db, self._task_id, origin)
+
+            # 1) Read-only GraphQL introspection probe (ActionRisk.READ_ONLY)
+            gql_url = f"{origin}/graphql"
+            gql_b64 = base64.b64encode(
+                json.dumps({"query": "{__schema{types{name}}}"}).encode("utf-8")
+            ).decode("ascii")
+            rcp_gql, _, err_gql = self._execute_readonly_http(
+                method="POST",
+                url=gql_url,
+                principal=clean_prin,
+                slot="sec_check_graphql",
+                headers={"content-type": "application/json"},
+                body_b64=gql_b64,
+            )
+            if err_gql is None and rcp_gql is not None:
+                self._probes_sent += 1
+                probes_used += 1
+                if rcp_gql.outcome is Outcome.OK and rcp_gql.status_code == 200:
+                    body_gql = _load_body_from_cas(self._cas, rcp_gql)
+                    f = audit_readonly_exposure(
+                        "/graphql", 200, body_gql, target_url=gql_url, baseline=hb
+                    )
+                    if f is not None:
+                        findings.append(f)
+
+            # 2) High-value read-only configuration/repository fingerprint probes
+            for idx, exp_path in enumerate(
+                ("/openapi.json", "/actuator/env", "/.git/HEAD", "/.env")
+            ):
+                if self._probes_sent >= self._max_probes:
+                    break
+                exp_url = f"{origin}{exp_path}"
+                rcp_exp, _, err_exp = self._execute_readonly_http(
+                    method="GET",
+                    url=exp_url,
+                    principal=clean_prin,
+                    slot=f"sec_check_exp_{idx}",
+                )
+                if err_exp is not None or rcp_exp is None:
+                    continue
+                self._probes_sent += 1
+                probes_used += 1
+                if rcp_exp.outcome is Outcome.OK and rcp_exp.status_code == 200:
+                    body_exp = _load_body_from_cas(self._cas, rcp_exp)
+                    f = audit_readonly_exposure(
+                        exp_path, 200, body_exp, target_url=exp_url, baseline=hb
+                    )
+                    if f is not None:
+                        findings.append(f)
+
+        out = {
+            "host": eff_host,
+            "checks_run": checks_run,
+            "probes_used": probes_used,
+            "findings_count": len(findings),
+            "findings": [item.model_dump(mode="json") for item in findings],
+        }
+        self._scan(out)
+        with contextlib.suppress(ValueError):
+            record_coverage_note(
+                self._db,
+                task_id=self._task_id,
+                asset_key=f"SUITE {eff_host} {raw_path}",
+                tried=f"security_checks:{','.join(checks_run)}",
+                result="lead" if findings else "none",
+                note=f"findings={len(findings)} probes={probes_used}",
+                source="auto",
+                canaries=self._canaries,
+            )
+        return out
 
     def propose_hypothesis(
         self,
@@ -929,8 +1129,11 @@ class WebApiToolbox:
         url: str,
         principal: str,
         slot: str,
+        headers: dict[str, str] | None = None,
+        body_b64: str | None = None,
     ) -> tuple[Any, str | None, str | None]:
         assert self._egress is not None
+        safe_headers = sanitize_custom_headers(headers)
         with Writer(self._db) as writer:
             intents = IntentStore(writer, self._clock, self._cas)
             seq = _next_step_seq(self._db, self._task_id)
@@ -941,6 +1144,8 @@ class WebApiToolbox:
                 idempotency_key="pending",
                 method=method,  # type: ignore[arg-type]
                 url=url,  # type: ignore[arg-type]
+                headers=safe_headers,
+                body_b64=body_b64,
                 principal=principal,
                 action_risk=ActionRisk.READ_ONLY,
             )
@@ -1220,11 +1425,29 @@ class WebApiToolbox:
                 )
             if action == "probe_url":
                 raw_qp = args.get("query_params")
+                raw_hdrs = args.get("headers")
                 return self.probe_url(
                     path=str(args.get("path") or ""),
                     principal=str(args.get("principal") or "anon"),
                     method=str(args.get("method") or "GET"),
                     query_params=raw_qp if isinstance(raw_qp, dict) else None,
+                    headers=(
+                        {str(k): str(v) for k, v in raw_hdrs.items()}
+                        if isinstance(raw_hdrs, dict)
+                        else None
+                    ),
+                    host=str(args.get("host") or ""),
+                )
+            if action == "run_security_checks":
+                raw_checks = args.get("checks")
+                return self.run_security_checks(
+                    checks=(
+                        [str(c) for c in raw_checks if isinstance(c, str)]
+                        if isinstance(raw_checks, list)
+                        else None
+                    ),
+                    target_path=str(args.get("target_path") or "/"),
+                    principal=str(args.get("principal") or "anon"),
                     host=str(args.get("host") or ""),
                 )
             if action == "propose_hypothesis":
@@ -1754,8 +1977,8 @@ def run_autonomous_webapi_agent(
                     "content": (
                         "未知 action/actions；仅可使用 list_endpoints / inspect_endpoint / "
                         "list_findings / list_principals / probe_readonly / probe_url / "
-                        "propose_hypothesis / verify_hypothesis / record_coverage / "
-                        "get_coverage / finish。"
+                        "run_security_checks / propose_hypothesis / verify_hypothesis / "
+                        "record_coverage / get_coverage / finish。"
                     ),
                 }
             )
