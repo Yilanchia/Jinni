@@ -1,16 +1,21 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const STATES = ["CONFIRMED", "NEEDS_HUMAN_INPUT", "INDETERMINATE", "RETRACTED", "UNKNOWN"];
+const STATES = ["CONFIRMED", "NEEDS_HUMAN_INPUT", "INDETERMINATE", "RETRACTED", "BUDGET_EXHAUSTED", "UNKNOWN"];
 let selectedStatus = "";
 let searchQuery = "";
 let selectedFindingKey = "";
-let activeView = "overview";
+let activeView = "chat";
 let records = [];
 let previousFocus = null;
 let sliceRequest = 0;
 let runtimeStatus = { mode: "isolated", llm_ready: false, vault_enabled: false, vault_principals: [] };
 let chatTurns = [];
 let jobsPollTimer = null;
+let taskNames = new Map();
+let historyRequest = 0;
+let chatScope = null;
+const timelines = new Map();
+const taskProgress = new Map();
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -30,12 +35,23 @@ async function api(path, method = "GET", body) {
     method === "GET"
       ? {}
       : { "X-Jinni-Action": "local-workbench", "Content-Type": "application/json" };
-  const response = await fetch(path, { method, body, headers });
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(typeof data.detail === "string" ? data.detail : "本地操作失败");
+  let response;
+  try {
+    response = await fetch(path, { method, body, headers });
+    if (response.ok) return await response.json();
+  } catch {
+    throw new Error("无法读取本地服务响应。请检查服务是否运行，刷新确认结果后再试。");
   }
-  return data;
+  const tips = {
+    400: "请检查填写内容、文件格式和授权范围后再试。",
+    403: "操作未获许可。请从本地工作台打开并核对权限。",
+    404: "记录已不可用。请刷新列表并重新选择。",
+    409: "当前状态不允许此操作。请刷新并检查任务就绪状态。",
+    422: "请检查必填项及输入格式。",
+  };
+  const error = new Error(tips[response.status] || "服务暂时无法完成操作。请先刷新核对进度，若仍失败请检查本地服务日志。");
+  error.status = response.status;
+  throw error;
 }
 
 function metric(label, value) {
@@ -44,8 +60,84 @@ function metric(label, value) {
   return node;
 }
 
+const LABELS = {
+  CONFIRMED: "已实证确认（可复现越权/漏洞）",
+  INDETERMINATE: "疑点待人工核实（未满足自动实证条件）",
+  NEEDS_HUMAN_INPUT: "需要你配合处理（如补充登录态/人工裁决）",
+  FALSIFIED: "已证伪/排除误报", RETRACTED: "已证伪/排除误报",
+  BUDGET_EXHAUSTED: "预算达到上限后安全停止", UNKNOWN: "结果不明，需人工核查",
+  CREATED: "已创建", QUEUED: "排队中", RUNNING: "进行中", COMPLETED: "已完成",
+  FAILED: "执行失败", CANCELLED: "已取消", PAUSED: "已暂停",
+  BOLA: "对象访问越权", BFLA: "功能权限越界", UNAUTH: "未登录访问",
+  TASK: "任务预算", HYPOTHESIS: "单条疑点预算", WORKER_RUN: "单次执行预算",
+  POSITIVE_BASELINE: "正常访问对照", NEGATIVE_BASELINE: "无权限对照",
+  CROSS_PRINCIPAL_REPLAY: "跨账号回放", ANON_REPLAY: "匿名回放", HOST_BASELINE: "站点对照",
+  mission_source_audit: "源码审计", mission_webapi_src: "网站与接口审计",
+  mission_greybox_autonomous: "联合审计", webapi_trial: "托管试跑", webapi_autonomous: "接口分析",
+  MISSION_TRIAGE_SUMMARY: "初步检查汇总", AUTONOMOUS_AGENT_SUMMARY: "自主分析汇总",
+  AGENT_STEP: "分析记录", COVERAGE_NOTE: "检查范围更新", HUMAN_RESOLUTION: "人工裁决",
+  TRIAL_JOB_SUMMARY: "托管试跑汇总", JOB_QUEUED: "作业排队", JOB_STARTED: "作业开始", JOB_SUBMITTED: "作业已提交", JOB_COMPLETED: "作业完成",
+  JOB_CANCELLED: "作业已取消", JOB_FAILED: "作业失败", CHAT_TURN: "对话记录",
+  TASK_CREATED: "新建任务", FINDING_CREATED: "新增结论", ASSET_IMPORTED: "导入资产",
+  observed: "已记录观察结果", lead: "发现线索", verified: "已验证", none: "暂无发现",
+  skip: "已跳过", blocked: "检查受阻", error: "检查出错",
+};
+const REASONS = {
+  FOUR_POINT_PASS: "四项验证均已通过。请核对证据并整理报告。",
+  SOFT404_MATCH: "响应与站点的默认错误页相似。请核对返回内容。",
+  PUBLIC_DATA_ONLY: "目前只看到公开数据。请确认数据的公开范围。",
+  CSRF_DETECTED: "请求受到防伪校验保护。请核对会话有效性。",
+  CSRF_OR_STATE_BLOCKED: "缺少一次性校验令牌或状态字段。请核对登录流程和授权记录。",
+  NONCE_EXPIRED: "一次性校验值已过期。请检查记录时间。",
+  SESSION_EXPIRED: "测试账号会话过期。请在本地凭据管理中更新登录态。",
+  SHARED_TENANT_UNKNOWN: "账号之间的共享关系不明。请向管理员确认权限边界。",
+  GRAPHQL_PARTIAL_ERROR: "接口只返回了部分结果。请核对出错的字段。",
+  POSITIVE_BASELINE_FAILED: "正常访问对照未通过。请核对账号权限与服务状态。",
+  NO_EVIDENCE_ID: "缺少证据编号。请核查原始记录是否完整。",
+  MISSING_REPLAY: "缺动态实证回放。请核对已有证据，暂缓确认。",
+  BUDGET_HIT: "预算已用完。请查看任务用量并评估剩余工作。",
+  WRITE_INTENT_UNKNOWN: "可能涉及写入或删除，按安全红线等待人工审批。请先核对影响范围。",
+};
+
+function label(key, fallback = "待核对") {
+  return Object.hasOwn(LABELS, key) ? LABELS[key] : fallback;
+}
+
+function reason(code) {
+  return Object.hasOwn(REASONS, code) ? REASONS[code] : "原因尚未归类。请查看技术详情并人工核对。";
+}
+
+function readable(text) {
+  return String(text ?? "").replace(/\b[A-Z][A-Z_]+\b/g, (word) =>
+    Object.hasOwn(REASONS, word) ? reason(word) : label(word, word === "STATE_MUTATING" ? "会修改数据" : word)
+  );
+}
+
+function shortId(id) {
+  return id?.length > 14 ? `${id.slice(0, 4)}…${id.slice(-6)}` : id;
+}
+
+function technical(data) {
+  const details = el("details", null, "technical");
+  details.append(el("summary", "查看底层技术详情 / 原始 JSON"), el("pre", JSON.stringify(data, null, 2)));
+  return details;
+}
+
+function riskTag(record) {
+  const levels = { CRITICAL: "严重风险", HIGH: "高风险", MEDIUM: "中风险", LOW: "低风险", INFO: "提示" };
+  const level = String(record.severity || record.risk_level || "").toUpperCase();
+  return Object.hasOwn(levels, level) ? el("span", levels[level], "risk " + level) : el("span", "风险未评级", "risk");
+}
+
+function findingProgress(parent, record) {
+  const steps = ["记录疑点", "收集证据", "得出结论"];
+  const resolved = ["CONFIRMED", "FALSIFIED", "RETRACTED"].includes(record.status);
+  const count = resolved ? 3 : record.evidence_chain?.length ? 2 : 1;
+  budgetBar(parent, "核查阶段 · " + steps[count - 1], count, steps.length, false);
+}
+
 function badge(status) {
-  return el("span", status, "badge " + status);
+  return el("span", label(status), "badge " + status);
 }
 
 function empty(target, message) {
@@ -102,25 +194,29 @@ function renderOverview(data) {
   $("summary").replaceChildren(
     metric("任务总数", data.tasks.length),
     metric("结论记录", records.length),
-    metric("已实证 (CONFIRMED)", records.filter((r) => r.status === "CONFIRMED").length),
+    metric("已实证确认", records.filter((r) => r.status === "CONFIRMED").length),
     metric("待人工补充", records.filter((r) => r.status === "NEEDS_HUMAN_INPUT").length)
   );
 
+  taskProgress.clear();
   $("tasks").replaceChildren();
   const taskSelect = $("import-task-select");
   const prevSelected = taskSelect ? taskSelect.value : "";
   if (taskSelect) taskSelect.replaceChildren();
   for (const task of data.tasks) {
     if (taskSelect) {
-      const opt = el("option", `${task.name} (${task.task_id})`);
+      const opt = el("option", `${task.name} (${shortId(task.task_id)})`);
       opt.value = task.task_id;
       taskSelect.append(opt);
     }
     const card = el("article", null, "panel-card");
     const top = el("div", null, "card-top");
-    top.append(el("h3", task.name, "card-title"), badge(task.state));
-    card.append(top, el("p", task.task_id, "mono-id"));
+    top.append(el("h3", task.name, "card-title"), riskTag(task), badge(task.state));
+    card.append(top, el("span", shortId(task.task_id), "mono-id"));
 
+    const progress = el("div");
+    taskProgress.set(task.task_id, progress);
+    card.append(progress);
     const taskActions = el("div", null, "actions");
     const checkBtn = el("button", "检查就绪状态", "btn btn-sm");
     checkBtn.type = "button";
@@ -130,7 +226,7 @@ function renderOverview(data) {
         () => api(`/api/tasks/${encodeURIComponent(task.task_id)}/readiness`),
         (r) => {
           const msg = r.ready
-            ? `任务 ${task.task_id} 已就绪（端点数 ${r.endpoint_count} · 限速 ${r.max_rps} RPS）`
+            ? `${task.name} 已就绪（${r.endpoint_count} 个接口 · 每秒最多 ${r.max_rps} 次请求）`
             : `尚未就绪：${(r.missing_items || []).join("；")}`;
           notice(msg, !r.ready);
         }
@@ -143,7 +239,7 @@ function renderOverview(data) {
         trialBtn,
         () => api(`/api/tasks/${encodeURIComponent(task.task_id)}/run-trial`, "POST", "{}"),
         (res) => {
-          notice(`已入队 Web/API 托管试跑作业 ${res.job ? res.job.job_id : ""}`);
+          notice("托管试跑已排队。");
           switchView("overview");
         }
       )
@@ -155,7 +251,7 @@ function renderOverview(data) {
         autoBtn,
         () => api(`/api/tasks/${encodeURIComponent(task.task_id)}/run-autonomous`, "POST", "{}"),
         (res) => {
-          notice(`已入队自主 ReAct 规划作业 ${res.job ? res.job.job_id : ""}`);
+          notice("自主分析已排队。");
           switchView("overview");
         }
       )
@@ -165,15 +261,16 @@ function renderOverview(data) {
 
     for (const b of data.budgets.filter((item) => item.task_id === task.task_id)) {
       const block = el("div", null, "budget-block");
-      block.append(el("div", `${b.level} · ${b.owner_id}`, "budget-owner"));
+      block.append(el("div", `${label(b.level, "预算")} · ${shortId(b.owner_id)}`, "budget-owner"));
       const grid = el("div", null, "budget-grid");
-      budgetBar(grid, "steps", b.used_steps, b.max_steps);
-      budgetBar(grid, "prompt_tokens", b.used_prompt_tokens, b.max_prompt_tokens);
-      budgetBar(grid, "completion_tokens", b.used_completion_tokens, b.max_completion_tokens);
-      budgetBar(grid, "http_requests", b.used_http_requests, b.max_http_requests);
+      budgetBar(grid, "执行步骤", b.used_steps, b.max_steps);
+      budgetBar(grid, "模型输入量", b.used_prompt_tokens, b.max_prompt_tokens);
+      budgetBar(grid, "模型输出量", b.used_completion_tokens, b.max_completion_tokens);
+      budgetBar(grid, "网络请求", b.used_http_requests, b.max_http_requests);
       block.append(grid);
       card.append(block);
     }
+    card.append(technical(task));
     $("tasks").append(card);
   }
   if (taskSelect) {
@@ -192,11 +289,15 @@ function renderOverview(data) {
   $("events").replaceChildren();
   for (const event of data.events) {
     const row = el("div", null, "event-row");
+    const payload = eventPayload(event.payload);
+    const task = data.tasks.find((t) => t.task_id === event.task_id);
+    const body = el("div");
+    body.append(el("div", eventSummary(event.kind, payload)), technical({ ...event, payload }));
     row.append(
-      el("span", new Date(event.ts).toLocaleString(), "event-time"),
-      el("span", event.kind, "event-kind"),
-      el("span", event.task_id, "event-task"),
-      el("span", `${event.ref_id ? event.ref_id + " · " : ""}${event.payload}`, "event-payload")
+      el("span", new Date(event.ts).toLocaleString("zh-CN"), "event-time"),
+      el("span", label(event.kind, "任务记录"), "event-kind"),
+      el("span", task?.name || "工作台", "event-task"),
+      body
     );
     $("events").append(row);
   }
@@ -211,7 +312,7 @@ function appendBulletSection(parent, title, items) {
   block.append(el("div", title, "detail-label"));
   const list = el("ul");
   for (const item of items) {
-    list.append(el("li", item));
+    list.append(el("li", readable(item)));
   }
   block.append(list);
   parent.append(block);
@@ -221,16 +322,20 @@ function findingKey(record) {
   return `${record.task_id}:${record.finding_id}`;
 }
 
+function matchesStatus(record, status) {
+  return !status || record.status === status || (status === "RETRACTED" && record.status === "FALSIFIED");
+}
+
 function visibleFindings() {
   const q = searchQuery.trim().toLowerCase();
   return records.filter((r) => {
-    if (selectedStatus && r.status !== selectedStatus) return false;
+    if (!matchesStatus(r, selectedStatus)) return false;
     if (!q) return true;
     const haystack = [
       r.title,
       r.target,
       r.vuln_class,
-      r.reasoning_summary,
+      r.reasoning_summary, label(r.status), label(r.vuln_class), ...(r.reason_codes || []).map(reason),
       ...(r.reason_codes || []),
     ]
       .join(" ")
@@ -242,22 +347,22 @@ function visibleFindings() {
 function renderFindingDetail(record) {
   const container = $("finding-detail");
   if (!record) {
-    empty(container, "在左侧选择一条结论，查看推理依据、原因码与 L2 证据链。");
+    empty(container, "在左侧选择一条结论，查看推理依据、原因与原始证据。");
     return;
   }
 
   const head = el("div", null, "card-top");
-  head.append(badge(record.status), el("span", `${record.vuln_class} · ${record.finding_id}`, "mono-meta"));
+  head.append(badge(record.status), el("span", `${label(record.vuln_class)} · ${shortId(record.finding_id)}`, "mono-meta"));
 
-  const title = el("h2", record.title, "detail-title");
-  const target = el("p", `${record.target} · ${record.task_id}`, "mono-id");
+  const title = el("h2", readable(record.title), "detail-title");
+  const target = el("p", `${record.target} · ${shortId(record.task_id)}`, "mono-id");
 
   const summaryBlock = el("div", null, "detail-block");
-  summaryBlock.append(el("div", "推理摘要与裁决依据", "detail-label"), el("p", record.reasoning_summary));
+  summaryBlock.append(el("div", "推理摘要与裁决依据", "detail-label"), el("p", readable(record.reasoning_summary)));
   if (record.reason_codes && record.reason_codes.length) {
     const reasons = el("div", null, "reason-row");
     for (const code of record.reason_codes) {
-      reasons.append(el("span", code, "code-chip"));
+      reasons.append(el("span", reason(code), "code-chip"));
     }
     summaryBlock.append(reasons);
   }
@@ -268,7 +373,7 @@ function renderFindingDetail(record) {
   appendBulletSection(container, "未验证边界", record.unverified_boundaries);
 
   const evBlock = el("div", null, "detail-block");
-  evBlock.append(el("div", `证据链（点击下钻 L2 原文 · ${record.evidence_chain.length} 项）`, "detail-label"));
+  evBlock.append(el("div", `证据链（点击查看原文 · ${record.evidence_chain.length} 项）`, "detail-label"));
   if (!record.evidence_chain.length) {
     evBlock.append(el("p", "暂无网关证据链记录。", "mono-meta"));
   } else {
@@ -276,9 +381,9 @@ function renderFindingDetail(record) {
       const btn = el("button", null, "evidence-btn");
       btn.type = "button";
       btn.append(
-        el("span", `${ev.role} · principal=${ev.principal} · ${ev.gateway_evidence_id}`, "evidence-role"),
-        el("span", ev.artifact_locator, "evidence-loc"),
-        el("span", ev.summary, "evidence-sum")
+        el("span", `${label(ev.role, "证据")} · 账号 ${ev.principal}`, "evidence-role"),
+        el("span", "查看原文", "evidence-loc"),
+        el("span", readable(ev.summary), "evidence-sum")
       );
       btn.addEventListener("click", () => openSlice(record.task_id, ev.artifact_locator));
       evBlock.append(btn);
@@ -291,7 +396,7 @@ function renderFindingDetail(record) {
   costBlock.append(
     el(
       "div",
-      `成本统计: LLM=${c.llm_calls} 次 · Prompt=${c.prompt_tokens} · Completion=${c.completion_tokens} · HTTP=${c.http_requests_sent} 次`,
+      `模型调用 ${c.llm_calls} 次 · 输入 ${c.prompt_tokens} · 输出 ${c.completion_tokens} · 网络请求 ${c.http_requests_sent} 次`,
       "mono-meta"
     )
   );
@@ -307,7 +412,7 @@ function renderFindingDetail(record) {
     btn.addEventListener("click", () => downloadFindingExport(btn, record.task_id, record.finding_id, fmt.id));
     exportBlock.append(btn);
   }
-  container.append(exportBlock);
+  container.append(exportBlock, technical(record));
 }
 
 async function downloadFindingExport(button, taskId, findingId, format) {
@@ -354,9 +459,11 @@ function renderFindings() {
     item.setAttribute("aria-selected", String(isSelected));
 
     const top = el("div", null, "finding-item-top");
-    top.append(badge(r.status), el("span", r.vuln_class, "mono-meta"));
-    item.append(top, el("div", r.title, "finding-item-title"), el("div", r.target, "finding-item-target"));
+    top.append(badge(r.status), riskTag(r), el("span", label(r.vuln_class), "mono-meta"));
+    item.append(top, el("div", readable(r.title), "finding-item-title"), el("div", r.target, "finding-item-target"));
 
+    item.append(el("span", shortId(r.finding_id), "mono-meta"));
+    findingProgress(item, r);
     item.addEventListener("click", () => {
       selectedFindingKey = key;
       renderFindings();
@@ -372,8 +479,8 @@ function renderFindings() {
 
   $("filters").replaceChildren();
   for (const status of ["", ...STATES]) {
-    const count = records.filter((r) => !status || r.status === status).length;
-    const b = el("button", `${status || "全部"} ${count}`, status === selectedStatus ? "active" : "");
+    const count = records.filter((r) => matchesStatus(r, status)).length;
+    const b = el("button", `${status ? label(status).split("（")[0] : "全部"} ${count}`, status === selectedStatus ? "active" : "");
     b.type = "button";
     b.setAttribute("aria-pressed", String(status === selectedStatus));
     b.addEventListener("click", () => {
@@ -394,7 +501,7 @@ function resolutionControls(card, taskId, findingId, allowConfirm) {
   const choices = allowConfirm ? ["CONFIRMED", "RETRACTED"] : ["RETRACTED"];
   for (const decision of choices) {
     const button = el("button", decision === "CONFIRMED"
-      ? "确认有效 (CONFIRMED)" : "驳回撤回 (RETRACTED)");
+      ? "确认有效" : "排除误报");
     button.type = "button";
     button.addEventListener("click", () => action(button, () => {
       if (!note.value.trim()) throw new Error("请填写人工核查备注");
@@ -413,17 +520,19 @@ function renderInbox(data) {
   for (const record of data.findings) {
     const card = el("article", null, "panel-card");
     const top = el("div", null, "card-top");
-    top.append(badge(record.status), el("span", `${record.vuln_class} · ${record.task_id}`, "mono-meta"));
-    card.append(top, el("h3", record.title, "detail-title"), el("p", record.target, "mono-id"));
+    top.append(badge(record.status), el("span", `${label(record.vuln_class)} · ${shortId(record.task_id)}`, "mono-meta"));
+    card.append(top, el("h3", readable(record.title), "detail-title"), el("p", record.target, "mono-id"));
+    top.append(riskTag(record));
+    appendBulletSection(card, "原因与建议", (record.reason_codes || []).map(reason));
     appendBulletSection(card, "待答问题", record.questions_for_human);
     appendBulletSection(card, "未验证边界", record.unverified_boundaries);
     for (const ev of record.evidence_chain) {
       const btn = el("button", null, "evidence-btn");
       btn.type = "button";
       btn.append(
-        el("span", `${ev.role} · ${ev.principal}`, "evidence-role"),
-        el("span", ev.artifact_locator, "evidence-loc"),
-        el("span", ev.summary, "evidence-sum")
+        el("span", `${label(ev.role, "证据")} · 账号 ${ev.principal}`, "evidence-role"),
+        el("span", "查看原文", "evidence-loc"),
+        el("span", readable(ev.summary), "evidence-sum")
       );
       btn.addEventListener("click", () => openSlice(record.task_id, ev.artifact_locator));
       card.append(btn);
@@ -442,6 +551,7 @@ function renderInbox(data) {
       }));
       card.append(by, reason, approve);
     }
+    card.append(technical(record));
     resolutionControls(card, record.task_id, record.finding_id, record.status === "NEEDS_HUMAN_INPUT");
     container.append(card);
   }
@@ -449,11 +559,11 @@ function renderInbox(data) {
   for (const item of data.resumable_hypotheses || []) {
     const card = el("article", null, "panel-card");
     const top = el("div", null, "card-top");
-    top.append(badge("INDETERMINATE"), el("span", `${item.vuln_class} · ${item.reason_code} · ${item.task_id}`, "mono-meta"));
+    top.append(badge("INDETERMINATE"), el("span", `${label(item.vuln_class)} · ${shortId(item.task_id)}`, "mono-meta"));
     card.append(
       top,
       el("h3", item.title, "detail-title"),
-      el("p", `${item.hypothesis_id} · 可刷新凭据后仅复测本假设 (epoch=${item.resume_epoch})`, "mono-id")
+      el("p", reason(item.reason_code)), technical(item)
     );
     const resumeBtn = el("button", "凭据已刷新 · 续跑复测", "btn btn-sm");
     resumeBtn.type = "button";
@@ -482,18 +592,18 @@ function renderInbox(data) {
   for (const item of [...data.unknown_hypotheses, ...data.unknown_intents]) {
     const card = el("article", null, "panel-card");
     const top = el("div", null, "card-top");
-    top.append(badge("UNKNOWN"), el("span", item.task_id, "mono-meta"));
+    top.append(badge("UNKNOWN"), el("span", shortId(item.task_id), "mono-meta"));
     card.append(
       top,
-      el("h3", item.title || "写操作/执行状态 UNKNOWN · 需人工核查恢复", "detail-title"),
-      el("p", item.node_id || item.intent_id, "mono-id")
+      el("h3", item.title || "执行结果不明，请先人工核对", "detail-title"),
+      technical(item)
     );
     resolutionControls(card, item.task_id, item.node_id || item.intent_id, false);
     container.append(card);
   }
 
   if (!container.children.length) {
-    empty(container, "收件箱已清空，暂无待人工补充或 UNKNOWN 挂起项。");
+    empty(container, "收件箱已清空，暂无待人工补充或结果不明的记录。");
   }
 }
 
@@ -559,6 +669,7 @@ async function refresh() {
   ]);
   runtimeStatus = status;
   records = findings.findings;
+  taskNames = new Map(overview.tasks.map((t) => [t.task_id, t.name]));
   renderOverview(overview);
   renderJobsPanel(jobsData.jobs || []);
   renderFindings();
@@ -566,69 +677,89 @@ async function refresh() {
   renderEval(evaluation);
   updateCounts(overview, inbox, evaluation);
   renderRuntimeAndSelectors(overview);
-  await loadChatHistory();
+  if (chatScope !== $("chat-task-select").value) await loadChatHistory();
+}
+
+function eventPayload(value) {
+  if (typeof value !== "string") return value;
+  try { return JSON.parse(value); } catch { return value; }
+}
+
+function stepText(step) {
+  const thought = String(step.thought || "").trim();
+  const summary = thought && !/^[{[]/.test(thought) ? readable(thought).slice(0, 200) : "已记录本轮分析结果";
+  return `第 ${step.turn ?? "?"} 轮思考：${summary}`;
+}
+
+function eventSummary(kind, payload) {
+  const data = payload && typeof payload === "object" ? payload : {};
+  if (kind === "AGENT_STEP") return stepText(data);
+  if (kind === "COVERAGE_NOTE") return [data.asset_key, label(data.result, "已记录检查范围")].filter(Boolean).join(" · ");
+  if (kind === "HUMAN_RESOLUTION") return label(data.decision, "已记录核查意见");
+  if (kind === "CHAT_TURN") return "已保存一轮对话";
+  return formatJobResultSummary(data) || label(data.status, "已保存记录");
 }
 
 function formatJobResultSummary(result) {
-  if (!result || typeof result !== "object") return "";
-  if (result.hypotheses_proposed !== undefined) {
-    return (
-      `\n自主轮次: ${result.agent_turns ?? 0} · 工具调用: ${result.tool_calls ?? 0}` +
-      ` · 只读探针: ${result.probes_sent ?? 0} · 新建假设: ${result.hypotheses_proposed ?? 0}` +
-      ` · 独立实证: ${result.verifications_run ?? 0} · 已实证(CONFIRMED): ${result.confirmed_count ?? 0}` +
-      ` · 模式: ${result.audit_mode || "offline"}`
-    );
-  }
-  if (result.trial_status !== undefined) {
-    return (
-      `\n试跑状态: ${result.trial_status} · 生成线索: ${result.findings_created ?? 0}` +
-      ` · LLM: ${result.llm_calls ?? 0} · HTTP: ${result.http_requests ?? 0}` +
-      ` · 模式: ${result.audit_mode || "fake"}`
-    );
-  }
-  const reactPart =
-    Number(result.agent_turns || 0) > 0
-      ? ` · 自主轮次: ${result.agent_turns} · 工具调用: ${result.tool_calls ?? 0}`
-      : "";
-  return (
-    `\n已索引端点: ${result.endpoints_indexed ?? 0} · 提取路由: ${result.routes_extracted ?? 0} · 缺鉴权线索: ${result.missing_auth_hints ?? 0}` +
-    `\n候选审计: ${result.candidates_analyzed ?? 0} · 生成线索: ${result.findings_created ?? 0} · 模式: ${result.audit_mode || "offline"}${reactPart}`
-  );
+  const summary = result?.summary ?? result;
+  if (!summary) return "";
+  const fields = {
+    recon_endpoints_discovered: "自动发现接口", endpoints_indexed: "收录接口",
+    routes_extracted: "识别路由", candidates_analyzed: "已分析候选项",
+    agent_turns: "分析轮数", hypotheses_proposed: "新增疑点",
+    verifications_run: "独立验证", findings_created: "生成线索", confirmed_count: "实证确认",
+    tool_calls: "工具调用", probes_sent: "只读检查", http_requests: "网络请求", llm_calls: "模型调用",
+  };
+  const parts = Object.entries(fields)
+    .filter(([key]) => Number.isFinite(summary[key]))
+    .map(([key, name]) => `${name} ${summary[key]}`);
+  if (summary.next_state) parts.push("任务" + label(summary.next_state));
+  if (summary.trial_status) parts.push("试跑" + label(summary.trial_status, "结果已记录"));
+  return parts.join(" · ");
+}
+
+const STAGES = {
+  queued: "等待执行", running: "正在准备任务", verify_setup: "正在核对授权范围",
+  triage: "正在整理资产清单", auto_recon: "正在自动发现站点结构…",
+  webapi_chain: "正在分析接口并核对证据", trial_precheck: "正在检查试跑条件",
+  trial_execute: "正在试跑", webapi_init: "正在整理接口与账号信息",
+  done: "正在保存结果", completed: "作业已完成", cancelled: "作业已取消",
+  failed: "作业未完成，请核对任务就绪状态与本地服务日志",
+};
+
+function stageText(job) {
+  const key = isActive(job) ? job.stage : job.status.toLowerCase();
+  return Object.hasOwn(STAGES, key) ? STAGES[key] : label(job.status);
+}
+
+function isActive(job) {
+  return job.status === "QUEUED" || job.status === "RUNNING";
 }
 
 function scheduleJobsAutoRefresh(jobs) {
-  const hasActive = (jobs || []).some((j) => j.status === "QUEUED" || j.status === "RUNNING");
-  if (hasActive && jobsPollTimer === null) {
-    jobsPollTimer = window.setInterval(async () => {
-      try {
-        const res = await api("/api/jobs");
-        const nextJobs = res.jobs || [];
-        renderJobsPanel(nextJobs);
-        const stillActive = nextJobs.some(
-          (j) => j.status === "QUEUED" || j.status === "RUNNING"
-        );
-        if (!stillActive) {
-          window.clearInterval(jobsPollTimer);
-          jobsPollTimer = null;
-          await refresh();
-        }
-      } catch {
-        if (jobsPollTimer !== null) {
-          window.clearInterval(jobsPollTimer);
-          jobsPollTimer = null;
-        }
-      }
-    }, 1500);
-  } else if (!hasActive && jobsPollTimer !== null) {
-    window.clearInterval(jobsPollTimer);
-    jobsPollTimer = null;
-  }
+  window.clearTimeout(jobsPollTimer);
+  if (!jobs.some(isActive)) return;
+  jobsPollTimer = window.setTimeout(async () => {
+    try {
+      const next = (await api("/api/jobs")).jobs || [];
+      renderJobsPanel(next);
+      if (!next.some(isActive)) await refresh();
+    } catch {
+      scheduleJobsAutoRefresh(jobs);
+    }
+  }, 2200);
 }
 
 function renderJobsPanel(jobs) {
   scheduleJobsAutoRefresh(jobs);
+  for (const [taskId, block] of taskProgress) {
+    const job = jobs.find((item) => item.task_id === taskId);
+    block.replaceChildren();
+    if (job) budgetBar(block, "最近作业 · " + stageText(job), job.progress ?? 0, 100, false);
+  }
   const panel = $("jobs-panel");
   if (!panel) return;
+  const expanded = new Set(Array.from(panel.querySelectorAll("details[open]"), (node) => node.dataset.job));
   panel.replaceChildren();
   if (!jobs.length) {
     empty(panel, "暂无后台托管作业；可通过智能体对话或任务卡片启动。");
@@ -638,14 +769,15 @@ function renderJobsPanel(jobs) {
     const card = el("article", null, "panel-card job-card");
     const top = el("div", null, "card-top");
     top.append(
-      el("span", `${job.job_id} · ${job.task_id} · ${job.kind}`, "mono-meta"),
+      el("strong", `${label(job.kind, "后台作业")} · ${taskNames.get(job.task_id) || shortId(job.task_id)}`),
       badge(job.status)
     );
     const bar = el("progress");
     bar.className = "job-progress";
     bar.max = 100;
     bar.value = job.progress || 0;
-    const msg = `${job.stage || "queued"} (${job.progress || 0}%) · ${job.message || ""}` + formatJobResultSummary(job.result);
+    bar.setAttribute("aria-label", "作业进度");
+    const msg = [`${stageText(job)} · ${bar.value}%`, formatJobResultSummary(job.result || job.summary)].filter(Boolean).join("\n");
     const msgNode = el("p", msg, "chat-text");
     const row = el("div", null, "actions");
     if (job.status === "QUEUED" || job.status === "RUNNING") {
@@ -655,7 +787,7 @@ function renderJobsPanel(jobs) {
         action(
           cancelBtn,
           () => api(`/api/jobs/${encodeURIComponent(job.job_id)}/cancel`, "POST", "{}"),
-          () => notice(`已发送取消信号：${job.job_id}`)
+          () => notice("已申请取消，请等待状态更新。")
         )
       );
       row.append(cancelBtn);
@@ -670,7 +802,10 @@ function renderJobsPanel(jobs) {
       traceBtn.addEventListener("click", () => openAgentTrace(traceBtn, job.task_id));
       row.append(traceBtn);
     }
-    card.append(top, bar, msgNode, row);
+    const details = technical(job);
+    details.dataset.job = job.job_id;
+    details.open = expanded.has(job.job_id);
+    card.append(top, bar, msgNode, row, details);
     panel.append(card);
   }
 }
@@ -719,7 +854,7 @@ function renderRuntimeAndSelectors(overview) {
       return;
     }
     for (const t of overview.tasks) {
-      const opt = el("option", `${t.name} (${t.task_id})`);
+      const opt = el("option", `${t.name} (${shortId(t.task_id)})`);
       opt.value = t.task_id;
       selectEl.append(opt);
     }
@@ -732,6 +867,10 @@ function renderRuntimeAndSelectors(overview) {
   syncTaskSelect($("chat-task-select"));
   syncTaskSelect($("wiz-task-select"));
 
+  syncFindingSelect();
+}
+
+function syncFindingSelect() {
   const fSelect = $("chat-finding-select");
   if (fSelect) {
     const prevF = fSelect.value;
@@ -742,7 +881,7 @@ function renderRuntimeAndSelectors(overview) {
     fSelect.append(noneOpt);
     const filtered = activeTid ? records.filter((r) => r.task_id === activeTid) : records;
     for (const r of filtered) {
-      const opt = el("option", `[${r.status}] ${r.title}`);
+      const opt = el("option", `[${label(r.status).split("（")[0]}] ${r.title}`);
       opt.value = r.finding_id;
       fSelect.append(opt);
     }
@@ -755,13 +894,20 @@ function renderRuntimeAndSelectors(overview) {
 async function loadChatHistory() {
   const container = $("chat-messages");
   if (!container) return;
+  const request = ++historyRequest;
   const tid = $("chat-task-select") ? $("chat-task-select").value : "";
+  chatScope = tid;
+  chatTurns = [];
+  renderChatMessages();
   const url = tid ? `/api/chat/history?task_id=${encodeURIComponent(tid)}` : "/api/chat/history";
   try {
     const res = await api(url);
+    if (request !== historyRequest) return;
     chatTurns = res.turns || [];
   } catch {
-    chatTurns = [];
+    if (request !== historyRequest) return;
+    chatScope = null;
+    notice("暂时无法加载对话，请重新选择任务或刷新页面。", true);
   }
   renderChatMessages();
 }
@@ -775,7 +921,7 @@ function executeChatAction(btn, act) {
   if (act.type === "run_range") {
     action(btn, () => api("/api/range-run", "POST"), (res) => {
       switchView("findings");
-      notice(`本地 7 场景靶场完成 (${res.task_id})`);
+      notice(`本地 7 场景靶场完成 (${shortId(res.task_id)})`);
     });
     return;
   }
@@ -794,7 +940,7 @@ function executeChatAction(btn, act) {
         if (res.status === "cli_required") {
           notice(`隔离模式下请运行: ${res.command}`);
         } else {
-          notice(`任务 ${params.task_id} 续跑完成`);
+          notice(`任务 ${shortId(params.task_id)} 续跑完成`);
         }
       }
     );
@@ -814,7 +960,7 @@ function executeChatAction(btn, act) {
           JSON.stringify({ name: params.name, allowed_hosts: params.allowed_hosts })
         ),
       (res) => {
-        notice(`已创建授权任务 ${res.name} (${res.task_id})`);
+        notice(`已创建授权任务 ${res.name} (${shortId(res.task_id)})`);
       }
     );
     return;
@@ -832,22 +978,48 @@ function executeChatAction(btn, act) {
   }
 }
 
-async function trackJobInChat(container, job, taskId) {
-  if (!container || !job) {
-    await refresh();
-    notice(`已提交后台托管作业 (${taskId})`);
+async function trackJobInChat(container, job, taskId, params, origin, index) {
+  if (!job?.job_id) {
+    notice("已提交，请到「任务与账本」核对作业状态。");
     return;
   }
 
-  const card = el("div", null, "chat-bubble assistant job-card");
+  const card = el("article", null, "chat-bubble assistant job-card");
+  timelines.set(job.job_id, { card, origin, taskId, index });
   const top = el("div", null, "card-top");
   const statusBadge = badge(job.status);
-  top.append(statusBadge, el("span", `${job.job_id} · ${taskId}`, "mono-meta"));
-  const msgNode = el("p", job.message || "作业已入队", "chat-text");
+  top.append(el("strong", "实时任务推进 · " + label(job.kind, "托管作业")), statusBadge);
+  const context = el("div", [
+    params.scheme?.toUpperCase(), params.focus_hint && "重点 · " + params.focus_hint, shortId(taskId),
+  ].filter(Boolean).join("　"), "job-context");
+  const msgNode = el("p", null, "chat-text");
   const bar = el("progress");
   bar.className = "job-progress";
   bar.max = 100;
-  bar.value = job.progress || 0;
+  bar.setAttribute("aria-label", "托管进度");
+  const timeline = el("ol", null, "timeline");
+  const results = el("p", null, "chat-text");
+  const details = technical(job);
+  const stages = new Map();
+  let steps = [];
+  function paint(cur, warning = "") {
+    statusBadge.textContent = label(cur.status);
+    statusBadge.className = "badge " + cur.status;
+    bar.value = cur.progress ?? 0;
+    if (isActive(cur) && cur.stage && !["queued", "running"].includes(cur.stage)) {
+      stages.set(cur.stage, stageText(cur));
+    }
+    msgNode.textContent = `${bar.value}% · ${stageText(cur)} ${warning}`;
+    const lines = Array.from(stages, ([key, name], i) => {
+      const active = isActive(cur) && key === cur.stage;
+      return `第 ${i + 1} 步：${active ? name : name.replace(/^正在|…$/g, "")}`;
+    });
+    lines.push(...steps.slice(-4).map(stepText));
+    if (!isActive(cur)) lines.push(stageText(cur));
+    timeline.replaceChildren(...lines.map((text) => el("li", text)));
+    results.textContent = formatJobResultSummary(cur.result || cur.summary);
+    details.querySelector("pre").textContent = JSON.stringify({ job: cur, steps }, null, 2);
+  }
 
   const actionsRow = el("div", null, "chat-actions");
   const cancelBtn = el("button", "取消作业", "btn btn-sm");
@@ -857,6 +1029,7 @@ async function trackJobInChat(container, job, taskId) {
     try {
       await api(`/api/jobs/${encodeURIComponent(job.job_id)}/cancel`, "POST", "{}");
     } catch (err) {
+      cancelBtn.disabled = false;
       notice(err.message, true);
     }
   });
@@ -868,41 +1041,50 @@ async function trackJobInChat(container, job, taskId) {
   findingsBtn.addEventListener("click", () => switchView("findings"));
   actionsRow.append(cancelBtn, viewBtn, findingsBtn);
 
-  card.append(top, msgNode, bar, actionsRow);
-  container.append(card);
+  card.append(top, context, bar, msgNode, timeline, results, actionsRow, details);
+  paint(job);
+  if (origin === chatScope || taskId === chatScope) container.append(card);
   container.scrollTop = container.scrollHeight;
+  notice("已提交，可在对话中查看进度。");
 
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 400));
-    let cur;
-    try {
-      cur = await api(`/api/jobs/${encodeURIComponent(job.job_id)}`);
-    } catch {
+  const jobPath = `/api/jobs/${encodeURIComponent(job.job_id)}`;
+  const tracePath = `/api/tasks/${encodeURIComponent(taskId)}/agent-trace`;
+  while (true) {
+    const [state, trace] = await Promise.allSettled([api(jobPath), api(tracePath)]);
+    if (trace.status === "fulfilled") {
+      steps = (trace.value.steps || []).filter((s) => !job.created_at || s.ts >= job.created_at);
+    }
+    if (state.status === "rejected") {
+      if ([403, 404].includes(state.reason.status)) {
+        msgNode.textContent = state.reason.message;
+        statusBadge.textContent = "跟踪已停止";
+        cancelBtn.hidden = true;
+        return;
+      }
+      msgNode.textContent = "进度暂时不可用，正在重连。也可刷新任务账本核对。";
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      continue;
+    }
+    const cur = state.value;
+    paint(cur, trace.status === "rejected" ? "分析记录暂不可用" : "");
+    if (!isActive(cur)) {
+      cancelBtn.hidden = true;
+      await refresh().catch((e) => notice(e.message, true));
       return;
     }
-    statusBadge.textContent = cur.status;
-    statusBadge.className = "badge " + cur.status;
-    bar.value = cur.progress || 0;
-    msgNode.textContent =
-      `${cur.stage} (${cur.progress || 0}%) · ${cur.message || ""}` +
-      formatJobResultSummary(cur.result);
-    if (["COMPLETED", "FAILED", "CANCELLED"].includes(cur.status)) {
-      cancelBtn.disabled = true;
-      await refresh();
-      if ($("chat-task-select")) $("chat-task-select").value = taskId;
-      notice(`托管作业 ${cur.job_id} 状态: ${cur.status}`);
-      return;
-    }
+    await new Promise((resolve) => setTimeout(resolve, 1600));
   }
 }
 
 async function launchManagedMission(btn, params) {
   const container = $("chat-messages");
+  const origin = chatScope;
+  const index = chatTurns.length;
   btn.disabled = true;
   notice("正在自动建项并提交后台托管作业…");
   try {
     const res = await api("/api/missions/launch", "POST", JSON.stringify(params));
-    await trackJobInChat(container, res.job, res.task_id);
+    await trackJobInChat(container, res.job, res.task_id, params, origin, index);
   } catch (e) {
     notice(e.message, true);
     btn.disabled = false;
@@ -911,6 +1093,8 @@ async function launchManagedMission(btn, params) {
 
 async function runManagedTrialFromChat(btn, params) {
   const container = $("chat-messages");
+  const origin = chatScope;
+  const index = chatTurns.length;
   btn.disabled = true;
   notice("正在自检授权与网关并入队 Web/API 托管试跑…");
   try {
@@ -919,7 +1103,7 @@ async function runManagedTrialFromChat(btn, params) {
       "POST",
       JSON.stringify({ scheme: params.scheme || "https" })
     );
-    await trackJobInChat(container, res.job, res.task_id);
+    await trackJobInChat(container, res.job, res.task_id, params, origin, index);
   } catch (e) {
     notice(e.message, true);
     btn.disabled = false;
@@ -928,15 +1112,17 @@ async function runManagedTrialFromChat(btn, params) {
 
 async function runAutonomousFromChat(btn, params) {
   const container = $("chat-messages");
+  const origin = chatScope;
+  const index = chatTurns.length;
   btn.disabled = true;
-  notice("正在启动多轮自主 Web/API 规划挖掘（ReAct）…");
+  notice("正在提交自主分析作业…");
   try {
     const res = await api(
       `/api/tasks/${encodeURIComponent(params.task_id)}/run-autonomous`,
       "POST",
       JSON.stringify({ scheme: params.scheme || "https" })
     );
-    await trackJobInChat(container, res.job, res.task_id);
+    await trackJobInChat(container, res.job, res.task_id, params, origin, index);
   } catch (e) {
     notice(e.message, true);
     btn.disabled = false;
@@ -953,14 +1139,20 @@ function renderChatMessages() {
       el("div", "Jinni 研究副驾驶", "chat-role"),
       el(
         "p",
-        "你好！我会基于当前脱敏后的任务账本、结论状态和证据摘要陪你一起分析，也可以直接给出可点击的工作台快捷按钮。点击上方快捷提问或输入问题开始吧。",
+        "今天想核对什么？\n选一个授权任务，告诉我你关心的页面或本地目录。我可以帮你梳理检查进度、解释证据，列出需要人工确认的事项。",
         "chat-text"
       )
     );
     container.append(welcome);
-    return;
   }
-  for (const turn of chatTurns) {
+  function appendTimelines(index) {
+    for (const item of timelines.values()) {
+      if (item.origin !== chatScope && item.taskId !== chatScope) continue;
+      if (index === Math.min(item.index, chatTurns.length)) container.append(item.card);
+    }
+  }
+  appendTimelines(0);
+  for (const [index, turn] of chatTurns.entries()) {
     if (turn.user_message) {
       const u = el("div", null, "chat-bubble user");
       u.append(el("div", "你", "chat-role"), el("p", turn.user_message, "chat-text"));
@@ -968,13 +1160,14 @@ function renderChatMessages() {
     }
     if (turn.reply) {
       const a = el("div", null, "chat-bubble assistant");
-      const modeTag =
+      if (turn.mode === "pending") a.classList.add("thinking");
+      const modeTag = turn.mode === "pending" ? "正在整理思路" :
         turn.mode === "live"
           ? "在线智能体"
           : turn.mode === "offline_fallback"
             ? "离线降级"
             : "离线副驾驶";
-      a.append(el("div", `Jinni · ${modeTag}`, "chat-role"), el("p", turn.reply, "chat-text"));
+      a.append(el("div", `Jinni · ${modeTag}`, "chat-role"), el("p", readable(turn.reply), "chat-text"));
       const actionsList = turn.suggested_actions || [];
       if (actionsList.length) {
         const bar = el("div", null, "chat-actions");
@@ -988,6 +1181,7 @@ function renderChatMessages() {
       }
       container.append(a);
     }
+    appendTimelines(index + 1);
   }
   container.scrollTop = container.scrollHeight;
 }
@@ -996,13 +1190,14 @@ async function sendChatMessage(rawText) {
   const input = $("chat-input");
   const sendBtn = $("chat-send");
   const text = (rawText !== undefined ? rawText : input.value || "").trim();
-  if (!text) return;
+  if (!text || sendBtn.disabled) return;
+  const request = ++historyRequest;
   const tid = $("chat-task-select") ? $("chat-task-select").value || null : null;
   const fid = $("chat-finding-select") ? $("chat-finding-select").value || null : null;
 
   sendBtn.disabled = true;
   if (rawText === undefined) input.value = "";
-  chatTurns.push({ user_message: text, reply: "正在思考…", suggested_actions: [], mode: "pending" });
+  chatTurns.push({ user_message: text, reply: "正在思考，生成计划…", suggested_actions: [], mode: "pending" });
   renderChatMessages();
   try {
     const res = await api(
@@ -1010,6 +1205,7 @@ async function sendChatMessage(rawText) {
       "POST",
       JSON.stringify({ message: text, task_id: tid, finding_id: fid })
     );
+    if (request !== historyRequest) return;
     chatTurns[chatTurns.length - 1] = {
       user_message: text,
       reply: res.reply,
@@ -1018,6 +1214,8 @@ async function sendChatMessage(rawText) {
     };
     renderChatMessages();
   } catch (e) {
+    if (request !== historyRequest) return;
+    if (!input.value && rawText === undefined) input.value = text;
     chatTurns.pop();
     renderChatMessages();
     notice(e.message, true);
@@ -1031,7 +1229,7 @@ async function openAgentTrace(button, taskId) {
   previousFocus = document.activeElement;
   $("drawer").hidden = false;
   $("drawer").focus();
-  $("slice-locator").textContent = `AGENT_STEP 推理轨迹 · ${taskId}`;
+  $("slice-locator").textContent = `分析记录 · ${taskNames.get(taskId) || shortId(taskId)}`;
   $("slice-meta").textContent = "加载中…";
   $("slice-text").textContent = "正在读取自主规划推理流水…";
   if (button) button.disabled = true;
@@ -1042,16 +1240,11 @@ async function openAgentTrace(button, taskId) {
     $("slice-meta").textContent = `共 ${steps.length} 步自主规划记录（已按脱敏规则过滤）`;
     $("slice-text").replaceChildren();
     if (!steps.length) {
-      $("slice-text").append(el("span", "该任务暂无自主规划 AGENT_STEP 记录。"));
+      $("slice-text").append(el("span", "该任务暂无分析记录。"));
       return;
     }
     for (const s of steps) {
-      const line =
-        `[Turn ${s.turn ?? "?"}] action=${s.action || ""}\n` +
-        `  thought: ${s.thought || ""}\n` +
-        `  args: ${JSON.stringify(s.args || {})}\n` +
-        `  obs: ${s.observation_preview || ""}\n\n`;
-      $("slice-text").append(el("span", line));
+      $("slice-text").append(el("div", stepText(s)), technical(s));
     }
   } catch (e) {
     if (request === sliceRequest) {
@@ -1163,13 +1356,13 @@ async function action(button, job, onDone) {
   }
 }
 
-$("refresh").addEventListener("click", () => action($("refresh"), refresh));
+$("refresh").addEventListener("click", () => action($("refresh"), () => Promise.resolve()));
 $("run-eval").addEventListener("click", () =>
   action($("run-eval"), async () => renderEval(await api("/api/eval", "POST")))
 );
 $("load-demo").addEventListener("click", () =>
   action($("load-demo"), () => api("/api/demo", "POST"), (res) => {
-    notice(`已加载演示任务 ${res.task_id}`);
+    notice(`已加载演示任务 ${shortId(res.task_id)}`);
   })
 );
 $("run-range").addEventListener("click", () =>
@@ -1179,7 +1372,7 @@ $("run-range").addEventListener("click", () =>
     (res) => {
       switchView("findings");
       notice(
-        `本地 7 场景靶场完成 (${res.task_id}) · LLM=${res.llm_calls} · HTTP=${res.http_requests}`
+        `本地 7 场景靶场完成 (${shortId(res.task_id)}) · LLM=${res.llm_calls} · HTTP=${res.http_requests}`
       );
     }
   )
@@ -1221,7 +1414,7 @@ $("create-task-btn").addEventListener("click", () =>
     },
     (res) => {
       if ($("import-task-select")) $("import-task-select").value = res.task_id;
-      notice(`已创建授权任务 ${res.name} (${res.task_id})`);
+      notice(`已创建授权任务 ${res.name} (${shortId(res.task_id)})`);
     }
   )
 );
@@ -1244,7 +1437,7 @@ $("asset-file").addEventListener("change", async () => {
     },
     (res) => {
       notice(
-        `已导入至 ${res.task_id} · snapshot=${res.snapshot_id} · ${res.delta_empty ? "无增量变化" : `新增 ${res.added} / 变更 ${res.changed}`}`
+        `已导入至 ${shortId(res.task_id)} · ${res.delta_empty ? "无增量变化" : `新增 ${res.added} / 变更 ${res.changed}`}`
       );
     }
   );
@@ -1256,7 +1449,7 @@ if ($("chat-send")) {
 }
 if ($("chat-input")) {
   $("chat-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       sendChatMessage();
     }
@@ -1269,6 +1462,7 @@ if ($("chat-quick-chips")) {
 }
 if ($("chat-task-select")) {
   $("chat-task-select").addEventListener("change", () => {
+    syncFindingSelect();
     loadChatHistory();
   });
 }
@@ -1290,7 +1484,7 @@ if ($("wiz-create-task")) {
         if ($("wiz-task-select")) $("wiz-task-select").value = res.task_id;
         if ($("chat-task-select")) $("chat-task-select").value = res.task_id;
         if ($("import-task-select")) $("import-task-select").value = res.task_id;
-        notice(`已创建授权任务 ${res.name} (${res.task_id})`);
+        notice(`已创建授权任务 ${res.name} (${shortId(res.task_id)})`);
       }
     )
   );
@@ -1416,7 +1610,7 @@ if ($("wiz-run-range")) {
   $("wiz-run-range").addEventListener("click", () =>
     action($("wiz-run-range"), () => api("/api/range-run", "POST"), (res) => {
       switchView("findings");
-      notice(`本地 7 场景靶场完成 (${res.task_id})`);
+      notice(`本地 7 场景靶场完成 (${shortId(res.task_id)})`);
     })
   );
 }
