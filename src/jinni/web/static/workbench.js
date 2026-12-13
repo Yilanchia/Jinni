@@ -638,6 +638,48 @@ function renderOverview(data) {
 
   taskProgress.clear();
   $("tasks").replaceChildren();
+  if (data.tasks.length >= 2) {
+    const compareWrap = el("section", null, "panel-card compare-bar");
+    const controls = el("div", null, "compare-controls");
+    const leftSel = document.createElement("select");
+    const rightSel = document.createElement("select");
+    for (const t of data.tasks) {
+      const lOpt = el("option", `${t.name} (${shortId(t.task_id)})`);
+      lOpt.value = t.task_id;
+      const rOpt = el("option", `${t.name} (${shortId(t.task_id)})`);
+      rOpt.value = t.task_id;
+      leftSel.append(lOpt);
+      rightSel.append(rOpt);
+    }
+    leftSel.value = data.tasks[1].task_id;
+    rightSel.value = data.tasks[0].task_id;
+    const cmpBtn = el("button", "对比两次运行", "btn btn-sm");
+    cmpBtn.type = "button";
+    const cmpOut = el("div", null, "compare-result");
+    cmpBtn.addEventListener("click", () =>
+      action(
+        cmpBtn,
+        () =>
+          api(
+            `/api/tasks/compare?left=${encodeURIComponent(leftSel.value)}&right=${encodeURIComponent(rightSel.value)}`
+          ),
+        (res) => {
+          cmpOut.replaceChildren();
+          const summaryLines = [
+            `状态变化: ${label(res.status_change.from, res.status_change.from)} -> ${label(res.status_change.to, res.status_change.to)}`,
+            `新增端点 (${res.added_endpoints.length}): ${res.added_endpoints.join(", ") || "无"}`,
+            `减少端点 (${res.removed_endpoints.length}): ${res.removed_endpoints.join(", ") || "无"}`,
+            `新增结论 (${res.added_findings.length}): ${res.added_findings.map((f) => f.title || f.finding_id).join(", ") || "无"}`,
+            `减少结论 (${res.removed_findings.length}): ${res.removed_findings.map((f) => f.title || f.finding_id).join(", ") || "无"}`,
+          ];
+          cmpOut.append(el("pre", summaryLines.join("\n")));
+        }
+      )
+    );
+    controls.append(el("strong", "运行对比"), leftSel, el("span", "vs"), rightSel, cmpBtn);
+    compareWrap.append(controls, cmpOut);
+    $("tasks").append(compareWrap);
+  }
   const taskSelect = $("import-task-select");
   const prevSelected = taskSelect ? taskSelect.value : "";
   if (taskSelect) taskSelect.replaceChildren();
@@ -703,7 +745,20 @@ function renderOverview(data) {
         }
       )
     );
-    taskActions.append(checkBtn, trialBtn, autoBtn);
+    const delBtn = el("button", "删除任务", "btn btn-sm btn-danger");
+    delBtn.type = "button";
+    delBtn.addEventListener("click", () => {
+      if (!window.confirm(`确认删除任务「${task.name}」及其全部账本证据与授权文件？此操作不可恢复。`)) return;
+      action(
+        delBtn,
+        () => api(`/api/tasks/${encodeURIComponent(task.task_id)}/delete`, "POST", "{}"),
+        () => {
+          notice(`已删除任务「${task.name}」`);
+          refresh();
+        }
+      );
+    });
+    taskActions.append(checkBtn, trialBtn, autoBtn, delBtn);
     card.append(taskActions);
 
     for (const b of data.budgets.filter((item) => item.task_id === task.task_id)) {
@@ -1386,18 +1441,35 @@ function renderReviewItems(container, data) {
       card.append(btn);
     }
     if (record.hypothesis_id && needsWriteReview(record)) {
+      const box = el("section", null, "approval-preview");
+      const why = (record.reason_codes || []).map(reason).join(" ") || "此验证需要发出可能改变服务端状态的请求，按安全规则等待你放行。";
+      box.append(
+        el("strong", `需要人工批准写操作 · ${record.target || "目标接口"}`),
+        el("p", why)
+      );
       const by = el("input");
       by.placeholder = "审批人";
-      const reason = el("input");
-      reason.placeholder = "审批理由";
-      const approve = el("button", "批准受控写验证");
+      by.value = "local-operator";
+      const reasonInput = el("input");
+      reasonInput.placeholder = "审批理由";
+      reasonInput.value = "授权范围内人工确认放行";
+      const actRow = el("div", null, "approval-actions");
+      const approve = el("button", "批准发送", "btn btn-sm");
       approve.type = "button";
       approve.addEventListener("click", () => action(approve, () => {
-        if (!by.value.trim() || !reason.value.trim()) throw new Error("请填写审批人与理由");
+        if (!by.value.trim() || !reasonInput.value.trim()) throw new Error("请填写审批人与理由");
         return api(`/api/tasks/${encodeURIComponent(record.task_id)}/hypotheses/${encodeURIComponent(record.hypothesis_id)}/approve`,
-          "POST", JSON.stringify({approved_by: by.value, reason: reason.value}));
+          "POST", JSON.stringify({approved_by: by.value, reason: reasonInput.value}));
       }));
-      card.append(by, reason, approve);
+      const skipBtn = el("button", "跳过（暂不发送）", "btn btn-sm");
+      skipBtn.type = "button";
+      skipBtn.addEventListener("click", () => {
+        card.hidden = true;
+        notice("已跳过该写操作待审批项，可随时刷新页面恢复查看。");
+      });
+      actRow.append(approve, skipBtn);
+      box.append(by, reasonInput, actRow);
+      card.append(box);
     }
     card.append(technical(record));
     if (record.status === "INDETERMINATE") {

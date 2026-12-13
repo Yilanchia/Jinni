@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import os
 import re
 import tempfile
 import threading
@@ -540,6 +541,148 @@ def create_app(
                 "content": content,
             }
         )
+
+    @app.get("/api/tasks/compare")
+    def compare_tasks(
+        left: str = Query(min_length=1),
+        right: str = Query(min_length=1),
+    ) -> Response:
+        def _snapshot_task(tid: str) -> dict[str, Any]:
+            t_row = read_one(
+                db,
+                "SELECT task_id, name, state, created_at, updated_at FROM tasks WHERE task_id=?",
+                (tid,),
+            )
+            if t_row is None:
+                raise HTTPException(404, f"Task not found: {tid}")
+            eps = {
+                str(r["canonical_key"])
+                for r in read_all(
+                    db,
+                    "SELECT canonical_key FROM ekg_nodes WHERE task_id=? AND type='Endpoint'",
+                    (tid,),
+                )
+            }
+            f_rows = read_all(
+                db,
+                "SELECT finding_id, status, record_json FROM findings WHERE task_id=?",
+                (tid,),
+            )
+            f_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for r in f_rows:
+                title = ""
+                target = ""
+                with contextlib.suppress(ValueError, TypeError):
+                    rec = json.loads(str(r["record_json"] or "{}"))
+                    title = str(rec.get("title") or "")
+                    target = str(rec.get("target") or "")
+                st = str(r["status"])
+                f_map[(title, target, st)] = {
+                    "finding_id": str(r["finding_id"]),
+                    "title": title,
+                    "target": target,
+                    "status": st,
+                }
+            rep_row = read_one(
+                db,
+                "SELECT payload FROM events WHERE task_id=? AND kind='FREE_AGENT_REPORT' "
+                "ORDER BY event_id DESC LIMIT 1",
+                (tid,),
+            )
+            outcome = None
+            requests_used = 0
+            if rep_row is not None and rep_row["payload"]:
+                with contextlib.suppress(ValueError, TypeError):
+                    rep = json.loads(str(rep_row["payload"]))
+                    outcome = rep.get("outcome")
+                    requests_used = int((rep.get("coverage") or {}).get("requests_used", 0))
+            return {
+                "meta": {
+                    "task_id": str(t_row["task_id"]),
+                    "name": str(t_row["name"]),
+                    "state": str(t_row["state"]),
+                    "created_at": int(t_row["created_at"]),
+                    "updated_at": int(t_row["updated_at"]),
+                    "outcome": outcome,
+                    "requests_used": requests_used,
+                    "endpoint_count": len(eps),
+                    "finding_count": len(f_map),
+                },
+                "endpoints": eps,
+                "findings": f_map,
+            }
+
+        l_snap = _snapshot_task(left)
+        r_snap = _snapshot_task(right)
+        l_eps = l_snap["endpoints"]
+        r_eps = r_snap["endpoints"]
+        l_f = l_snap["findings"]
+        r_f = r_snap["findings"]
+        added_f = [v for k, v in r_f.items() if k not in l_f]
+        removed_f = [v for k, v in l_f.items() if k not in r_f]
+        return checked(
+            {
+                "left": l_snap["meta"],
+                "right": r_snap["meta"],
+                "status_change": {
+                    "from": l_snap["meta"]["state"],
+                    "to": r_snap["meta"]["state"],
+                    "changed": l_snap["meta"]["state"] != r_snap["meta"]["state"],
+                },
+                "added_endpoints": sorted(r_eps - l_eps),
+                "removed_endpoints": sorted(l_eps - r_eps),
+                "added_findings": added_f,
+                "removed_findings": removed_f,
+            }
+        )
+
+    @app.post("/api/tasks/{task_id}/delete")
+    def delete_task(task_id: str) -> Response:
+        t_row = read_one(db, "SELECT task_id FROM tasks WHERE task_id=?", (task_id,))
+        if t_row is None:
+            raise HTTPException(404, "Task not found")
+        active_jobs = [
+            j
+            for j in job_manager.list_jobs(task_id=task_id)
+            if j.get("status") in ("QUEUED", "RUNNING")
+        ]
+        if active_jobs:
+            raise HTTPException(409, "Task has active running jobs; stop them before deleting")
+
+        with actions, Writer(db) as writer:
+
+            def _del_txn(conn: Any) -> None:
+                conn.execute(
+                    "DELETE FROM budget_ledger WHERE budget_id IN "
+                    "(SELECT budget_id FROM budgets WHERE task_id=?)",
+                    (task_id,),
+                )
+                conn.execute("DELETE FROM budgets WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM findings WHERE task_id=?", (task_id,))
+                conn.execute(
+                    "DELETE FROM hypothesis_transitions WHERE hypothesis_id IN "
+                    "(SELECT node_id FROM ptg_nodes WHERE task_id=?)",
+                    (task_id,),
+                )
+                conn.execute("DELETE FROM ptg_edges WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM ptg_nodes WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM graph_deltas WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM ekg_edges WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM ekg_nodes WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM snapshots WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM step_receipts WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM step_intents WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM host_baselines WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM events WHERE task_id=?", (task_id,))
+                conn.execute("UPDATE artifacts SET parent_id=NULL WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM artifacts WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM tasks WHERE task_id=?", (task_id,))
+
+            writer.run(_del_txn, name="delete_task")
+
+        auth_file = root / "auth" / f"{task_id}.toml"
+        auth_file.unlink(missing_ok=True)
+        return checked({"task_id": task_id, "deleted": True})
 
     @app.get("/api/tasks/{task_id}/free-report")
     def get_free_agent_report(task_id: str) -> Response:
@@ -2607,3 +2750,23 @@ def create_app(
         return checked(query_coverage(db, task_id))
 
     return app
+
+
+def create_default_app() -> FastAPI:
+    """无参应用工厂，供 uvicorn --reload 热重载模式使用。"""
+    from dataclasses import replace
+
+    from jinni.common.config import RuntimeConfig, load_config
+
+    cfg_env = os.environ.get("JINNI_RELOAD_CONFIG", "").strip()
+    data_env = os.environ.get("JINNI_RELOAD_DATA_DIR", "").strip()
+    cfg = load_config(cfg_env) if cfg_env and Path(cfg_env).is_file() else RuntimeConfig()
+    if data_env:
+        cfg = replace(cfg, data_dir=Path(data_env))
+    data_dir = cfg.data_dir.resolve()
+    vault_dir = data_dir.parent / "vault"
+    return create_app(
+        data_dir,
+        runtime_config=cfg,
+        vault_paths=(vault_dir / "sessions.json", vault_dir / "key"),
+    )

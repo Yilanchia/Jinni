@@ -1707,3 +1707,10 @@ body:has(dialog[open]) { overflow: hidden; }
 .event-stream-item { padding: 8px 10px; border: 1px solid var(--border); border-radius: 7px; margin: 6px 0; }
 .event-stream-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
 .event-stream-head small { color: var(--muted); }
+.compare-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.compare-controls select { min-width: 140px; max-width: 240px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); }
+.compare-result pre { margin: 10px 0 0; white-space: pre-wrap; font-size: 12px; }
+.approval-preview { margin: 10px 0; padding: 10px 12px; border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 8px; background: rgba(245, 158, 11, 0.06); }
+.approval-preview input { margin: 6px 6px 6px 0; }
+.approval-actions { display: flex; gap: 8px; margin-top: 6px; }
+.btn-danger { color: var(--rose); border-color: rgba(244, 63, 94, 0.35); }

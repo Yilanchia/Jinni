@@ -957,3 +957,102 @@ def test_task_events_and_diagnostic_bundle_and_canary_guard(workspace) -> None:
         assert blocked.status_code == 500
         assert secret not in blocked.text
         assert "credential check" in blocked.json()["detail"]
+
+
+def test_task_compare_and_delete_and_cli_reload_flag(workspace) -> None:
+    root, tid_left = workspace
+    db = root / "jinni.db"
+    tid_right = "tsk_compare_right_01"
+    with Writer(db) as writer:
+
+        def _seed_right(conn: Any) -> None:
+            conn.execute(
+                "INSERT INTO tasks(task_id,name,state,scope_json,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (tid_right, "demo-right", "COMPLETED", "{}", 2000, 3000),
+            )
+            conn.execute(
+                "INSERT INTO snapshots(snapshot_id,task_id,seq,source_kind,created_at) "
+                "VALUES (?,?,?,?,?)",
+                ("snp_right_1", tid_right, 1, "RECON", 2000),
+            )
+            conn.execute(
+                "INSERT INTO ekg_nodes(node_id,task_id,type,canonical_key,attrs_json,trust,"
+                "first_seen_snapshot,last_seen_snapshot) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    "ekg_right_ep1",
+                    tid_right,
+                    "Endpoint",
+                    "GET https://demo.invalid/v2/new-admin",
+                    "{}",
+                    "UNTRUSTED_EXTERNAL",
+                    "snp_right_1",
+                    "snp_right_1",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO ptg_nodes(node_id,task_id,type,status,title,vuln_class,"
+                "created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    "hyp_right_1",
+                    tid_right,
+                    "Hypothesis",
+                    "CONFIRMED",
+                    "New admin endpoint exposure",
+                    "BFLA",
+                    2000,
+                    2000,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO findings(finding_id,task_id,hypothesis_id,status,record_json,"
+                "created_at) VALUES (?,?,?,?,?,?)",
+                (
+                    "fnd_right_1",
+                    tid_right,
+                    "hyp_right_1",
+                    "CONFIRMED",
+                    json.dumps(
+                        {"title": "New admin exposure", "target": "/v2/new-admin"}
+                    ),
+                    2000,
+                ),
+            )
+
+        writer.run(_seed_right)
+
+    auth_dir = root / "auth"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    auth_file = auth_dir / f"{tid_right}.toml"
+    auth_file.write_text("authorized = true\n", encoding="utf-8")
+
+    with client_for(root) as client:
+        cmp_resp = client.get(f"/api/tasks/compare?left={tid_left}&right={tid_right}")
+        assert cmp_resp.status_code == 200
+        cmp_data = cmp_resp.json()
+        assert "GET https://demo.invalid/v2/new-admin" in cmp_data["added_endpoints"]
+        assert any(f["title"] == "New admin exposure" for f in cmp_data["added_findings"])
+        assert cmp_data["right"]["finding_count"] == 1
+
+        assert (
+            client.get(f"/api/tasks/compare?left={tid_left}&right=tsk_missing").status_code
+            == 404
+        )
+
+        del_resp = client.post(f"/api/tasks/{tid_right}/delete", headers=HEADERS)
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+        assert not auth_file.exists()
+        assert client.get(f"/api/tasks/{tid_right}/events").status_code == 404
+        assert client.post(f"/api/tasks/{tid_right}/delete", headers=HEADERS).status_code == 404
+
+        script = client.get("/static/workbench.js").text
+        assert "/api/tasks/compare" in script
+        assert "/delete" in script
+        for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+            assert unsafe not in script
+
+    parsed_start = cli.build_parser().parse_args(["start", "--reload"])
+    assert parsed_start.reload is True
+    parsed_ui = cli.build_parser().parse_args(["ui", "--reload"])
+    assert parsed_ui.reload is True

@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -439,6 +440,18 @@ def _serve_asgi(app: Any, *, host: str, port: int) -> None:
     uvicorn.run(app, host=host, port=port)
 
 
+def _serve_reload(*, host: str, port: int) -> None:
+    import uvicorn
+
+    uvicorn.run(
+        "jinni.web.workbench:create_default_app",
+        factory=True,
+        host=host,
+        port=port,
+        reload=True,
+    )
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     db_path, blob_dir = _paths(args.data_dir)
     if args.real:
@@ -780,7 +793,12 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     if not args.no_browser:
         _open_browser_when_ready(url)
     print(f"Jinni workbench: {url}")
-    _serve_asgi(app, host=args.host, port=args.port)
+    if getattr(args, "reload", False):
+        os.environ["JINNI_RELOAD_DATA_DIR"] = str(Path(args.data_dir).resolve())
+        os.environ.pop("JINNI_RELOAD_CONFIG", None)
+        _serve_reload(host=args.host, port=args.port)
+    else:
+        _serve_asgi(app, host=args.host, port=args.port)
     return EXIT_OK
 
 
@@ -796,22 +814,36 @@ def _cmd_start(args: argparse.Namespace) -> int:
     if not 1 <= args.port <= 65535:
         raise ValueError("port must be between 1 and 65535")
 
+    t0 = time.perf_counter()
     cfg_path = Path(args.config)
     cfg = load_config(cfg_path) if cfg_path.is_file() else RuntimeConfig()
     if args.data_dir is not None:
         cfg = replace(cfg, data_dir=Path(args.data_dir))
+    t_cfg_ms = int((time.perf_counter() - t0) * 1000)
+
+    t1 = time.perf_counter()
     data_dir = cfg.data_dir.resolve()
     db_path, _ = _paths(data_dir)
     init_db(db_path)
     if args.demo or read_one(db_path, "SELECT 1 FROM tasks LIMIT 1") is None:
         seed_demo(data_dir)
+    t_db_ms = int((time.perf_counter() - t1) * 1000)
 
+    t2 = time.perf_counter()
     vault_dir = data_dir.parent / "vault"
-    app = create_app(
-        data_dir,
-        runtime_config=cfg,
-        vault_paths=(vault_dir / "sessions.json", vault_dir / "key"),
+    reload_mode = bool(getattr(args, "reload", False))
+    app = (
+        None
+        if reload_mode
+        else create_app(
+            data_dir,
+            runtime_config=cfg,
+            vault_paths=(vault_dir / "sessions.json", vault_dir / "key"),
+        )
     )
+    t_app_ms = int((time.perf_counter() - t2) * 1000)
+    t_total_ms = int((time.perf_counter() - t0) * 1000)
+
     url = f"http://127.0.0.1:{args.port}"
     if not args.no_browser:
         _open_browser_when_ready(url)
@@ -820,7 +852,19 @@ def _cmd_start(args: argparse.Namespace) -> int:
         f"Jinni 工作台已启动: {url} (llm_mode={cfg.llm.mode}, "
         f"model={cfg.llm.worker.model}, llm_ready={llm_ready})"
     )
-    _serve_asgi(app, host=args.host, port=args.port)
+    print(
+        f"[jinni] startup: config={t_cfg_ms}ms, db={t_db_ms}ms, "
+        f"app={t_app_ms}ms, total={t_total_ms}ms"
+    )
+    if reload_mode:
+        os.environ["JINNI_RELOAD_DATA_DIR"] = str(data_dir)
+        if cfg_path.is_file():
+            os.environ["JINNI_RELOAD_CONFIG"] = str(cfg_path.resolve())
+        else:
+            os.environ.pop("JINNI_RELOAD_CONFIG", None)
+        _serve_reload(host=args.host, port=args.port)
+    else:
+        _serve_asgi(app, host=args.host, port=args.port)
     return EXIT_OK
 
 
@@ -1308,6 +1352,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--data-dir", default=default_dir)
     p_ui.add_argument("--demo", action="store_true", help="load built-in offline demo (idempotent)")
     p_ui.add_argument("--no-browser", action="store_true", help="do not open a browser")
+    p_ui.add_argument(
+        "--reload",
+        action="store_true",
+        help="enable uvicorn auto-reload for development",
+    )
     p_ui.set_defaults(func=_cmd_ui)
 
     p_start = sub.add_parser(
@@ -1320,6 +1369,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--data-dir", default=None)
     p_start.add_argument("--demo", action="store_true", help="seed built-in offline demo")
     p_start.add_argument("--no-browser", action="store_true", help="do not open a browser")
+    p_start.add_argument(
+        "--reload",
+        action="store_true",
+        help="enable uvicorn auto-reload for development",
+    )
     p_start.set_defaults(func=_cmd_start)
 
     p_gw = sub.add_parser("gateway")
