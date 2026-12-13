@@ -1652,3 +1652,44 @@ body:has(dialog[open]) { overflow: hidden; }
     max-height: none;
   }
 }
+
+/* Read-only mission delivery and review scope */
+.delivery, .delivery-tag {
+  --tone: var(--muted);
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--tone) 36%, transparent);
+}
+.delivery.blocked, .delivery-tag.blocked { --tone: #ffab78; background: #481f19; }
+.delivery.found, .delivery-tag.found { --tone: var(--emerald); }
+.delivery-tag { padding: 4px 9px; border-radius: 7px; font-size: 12px; font-weight: 700; }
+.delivery {
+  border-left: 4px solid var(--tone);
+  border-radius: 9px;
+  margin: 12px 0;
+  padding: 13px 15px;
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.delivery > div { display: grid; grid-template-columns: 6em minmax(0, 1fr); gap: 10px; align-items: baseline; }
+.delivery > div + div { margin-top: 5px; }
+.delivery > div span { color: #e4e4e7; }
+.delivery > footer { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; font-variant-numeric: tabular-nums; }
+.delivery-details { margin: 12px 0; min-width: 0; }
+.delivery-details summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+.delivery-details h4 { margin: 16px 0 8px; }
+.delivery-details pre, .ledger-evidence blockquote { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; }
+.ledger-finding { padding: 12px; border-radius: 8px; border: 1px solid var(--border); margin: 8px 0; }
+.ledger-finding strong { margin-right: 10px; }
+.ledger-evidence { border-left: 2px solid var(--border-strong); padding-left: 12px; margin-top: 12px; }
+.ledger-evidence small { display: block; color: var(--muted); margin-top: 5px; }
+.status-bin { display: grid; grid-template-columns: 5em 1fr 4em; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+.status-bin meter { width: 100%; }
+.status-bin span:last-child { text-align: right; }
+.review-tools { flex-wrap: wrap; }
+.review-tools .search-input { flex: 1 1 210px; min-width: 0; max-width: 100%; }
+.review-tools label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+#review-hide-demo { width: 16px; height: 16px; margin: 0; accent-color: var(--emerald); }
+.review-group[hidden] { display: none; }

@@ -132,10 +132,12 @@
           <span id="review-summary" class="mono-meta"></span>
         </div>
         <div class="review-tools">
+          <select id="review-task" class="search-input" aria-label="按任务筛选待我裁决"></select>
+          <label><input type="checkbox" id="review-hide-demo" checked> 隐藏演示数据</label>
           <input id="review-search" class="search-input" type="search" placeholder="搜索任务、授权域名或结论…" aria-label="筛选待审任务">
           <button type="button" id="review-toggle" class="btn">全部展开</button>
         </div>
-        <p id="review-empty" class="empty" hidden>没有匹配项。请换个关键词，或清空搜索查看全部任务。</p>
+        <p id="review-empty" class="empty" hidden>当前范围暂无待处理事项。可切换任务、清空搜索或显示演示数据。</p>
         <div id="inbox-items" class="inbox-list"></div>
       </section>
 

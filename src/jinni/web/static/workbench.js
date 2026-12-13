@@ -241,11 +241,7 @@ function renderWelcome(tasks, total) {
   }).format(new Date());
   welcome.querySelector("#welcome-tasks").textContent = tasks.length;
   welcome.querySelector("#welcome-findings").textContent = records.length;
-  welcome.querySelector("#welcome-inbox").textContent = total;
-  welcome.querySelector("#welcome-inbox").classList.toggle("pending", total > 0);
-  welcome.querySelector("#welcome-note").textContent = total
-    ? `有 ${total} 项记录需要核对，可以从待审列表继续。`
-    : tasks.length ? "待审事项已清空。选择任务查看进展，或直接输入问题。" : "从一段对话开始，或打开引导了解工作流程。";
+  updateWelcomePending(total);
   const recent = welcome.querySelector("#recent-work");
   recent.replaceChildren();
   if (!tasks.length) {
@@ -281,12 +277,9 @@ for (const link of welcome.querySelectorAll("[data-jump]")) {
   });
 }
 
-function updateCounts(overviewData, inboxData, evalData) {
+function updateCounts(overviewData, inboxTotal, evalData) {
   $("count-overview").textContent = String(overviewData.tasks.length);
   $("count-findings").textContent = String(records.length);
-  const inboxTotal = inboxData.task_groups.reduce((count, group) => count + group.pending_count, 0);
-  $("review-summary").textContent = `${inboxData.task_groups.length} 个任务 · ${inboxTotal} 项待处理`;
-  $("count-inbox").textContent = String(inboxTotal);
   renderWelcome(overviewData.tasks, inboxTotal);
   if (evalData && evalData.report) {
     const m = evalData.report.metrics;
@@ -307,7 +300,127 @@ function jobWarning(job) {
   return fallbackText(job?.result ?? job?.summary);
 }
 
+function delivery(value) {
+  const data = value?.outcome || value?.headline ? value : value?.summary;
+  if (!data?.outcome && !data?.headline) return null;
+  const h = data.headline || {};
+  const count = h.verified_count ?? data.confirmed_count ?? data.findings?.length;
+  const blocked = data.outcome === "BLOCKED_NEEDS_INPUT" || h.blocked || data.next_state === "PAUSED";
+  const found = data.outcome === "ISSUES_FOUND" || (!data.outcome && h.has_findings);
+  const title = blocked ? "已阻塞，等待补充" : found ? "已验证发现 " + (count ?? "—") + " 项"
+    : data.outcome === "NO_ISSUES_EXHAUSTED" ? "穷尽未见异常" : "结局待核对";
+  const cause = [data.blocker?.code, data.blocker?.detail].filter(Boolean).join(" · ")
+    || h.blocker_text || data.fallback_reason;
+  return { data, title, tone: blocked ? "blocked" : found ? "found" : "neutral",
+    lines: [
+      blocked && count != null ? title + " · 已验证 " + count + " 项" : title,
+      [cause || (blocked ? "阻塞原因未记录" : "无阻塞"), data.outcome_source && "来源 " + data.outcome_source].filter(Boolean).join(" · "),
+      h.next_step || "暂无建议",
+    ] };
+}
+
+function jobDelivery(job) {
+  return delivery(job?.result ?? job?.summary);
+}
+
+function outcomeBadge(info) {
+  return el("span", info.title, "delivery-tag " + info.tone);
+}
+
+function deliveryCard(info) {
+  const card = el("section", null, "delivery " + info.tone);
+  const labels = ["取证结局", "阻塞与来源", "下一步"];
+  info.lines.forEach((line, index) => {
+    const row = el("div");
+    row.append(el("small", labels[index]), el(index ? "span" : "strong", line));
+    card.append(row);
+  });
+  const c = info.data.coverage;
+  if (c) {
+    const stats = el("footer");
+    for (const [key, name] of [["requests_used", "请求"], ["unique_endpoints", "独立端点"], ["baseline_equivalent", "基线等价"]]) {
+      stats.append(el("span", name + " " + (c[key] ?? "—")));
+    }
+    card.append(stats);
+  }
+  return card;
+}
+
+function reportText(value) {
+  return typeof value === "object" && value ? JSON.stringify(value, null, 2) : String(value ?? "—");
+}
+
+function renderDeliveryReport(body, report) {
+  const info = delivery(report);
+  body.replaceChildren();
+  if (info) body.append(deliveryCard(info));
+  body.append(el("small", "运行档位 · " + (report.policy_profile || "未记录")));
+  if (report.summary) body.append(el("p", reportText(report.summary)));
+  const bins = Object.entries(report.coverage?.status_histogram || {});
+  const peak = Math.max(1, ...bins.map(([, count]) => Number(count)));
+  body.append(el("h4", "响应状态分布"));
+  if (!bins.length) body.append(el("small", "暂无响应记录"));
+  for (const [status, count] of bins) {
+    const row = el("div", null, "status-bin");
+    const bar = el("meter");
+    bar.max = peak;
+    bar.value = Number(count);
+    bar.setAttribute("aria-label", "状态 " + status + " 共 " + count + " 次");
+    row.append(el("span", status), bar, el("span", count));
+    body.append(row);
+  }
+  body.append(el("h4", "已验证发现 · " + (report.findings?.length || 0)));
+  for (const finding of report.findings || []) {
+    const item = el("section", null, "ledger-finding");
+    item.append(el("strong", finding.title), riskTag({ severity: finding.severity_model }),
+      el("small", [finding.finding_id, finding.category].filter(Boolean).join(" · ")),
+      el("p", reportText(finding.claim)), el("p", "验证记录 · " + reportText(finding.verification)));
+    for (const e of finding.evidence || []) {
+      const evidence = el("div", null, "ledger-evidence");
+      evidence.append(el("code", [e.status, e.method, e.url].join(" ")),
+        el("small", [e.evidence_id, e.artifact_id, e.quote_verified === true ? "引文已核对" : "引文未核对"].filter(Boolean).join(" · ")),
+        el("blockquote", e.quote || "无引文"));
+      item.append(evidence);
+    }
+    body.append(item);
+  }
+  if (report.coverage?.not_tested?.length) {
+    body.append(el("h4", "未覆盖范围"), el("pre", reportText(report.coverage.not_tested)));
+  }
+  const leads = report.unverified_leads || [];
+  body.append(el("h4", "未验证线索 · " + leads.length));
+  for (const lead of leads) body.append(el("pre", reportText(lead)));
+  const budget = el("details");
+  budget.append(el("summary", "预算使用明细"), el("pre", reportText(report.budget)));
+  body.append(budget);
+}
+
+function deliveryDetails(taskId) {
+  const details = el("details", null, "delivery-details");
+  const body = el("div");
+  body.setAttribute("aria-live", "polite");
+  details.append(el("summary", "查看交付单与账本证据"), body);
+  let loading = false;
+  details.addEventListener("toggle", async () => {
+    if (!details.open || loading) return;
+    loading = true;
+    body.textContent = "正在读取交付单…";
+    try {
+      const { report } = await api("/api/tasks/" + encodeURIComponent(taskId) + "/free-report");
+      if (report) renderDeliveryReport(body, report);
+      else body.textContent = "此任务暂无全自主交付单。";
+    } catch {
+      body.textContent = "交付单读取失败，请收起后重试。";
+    } finally {
+      loading = false;
+    }
+  });
+  return details;
+}
+
 function taskBadge(task) {
+  const info = jobDelivery(latestJobs.get(task.task_id));
+  if (info) return outcomeBadge(info);
   const warning = jobWarning(latestJobs.get(task.task_id));
   return warning ? el("span", warning, "fallback-alert") : badge(task.state);
 }
@@ -320,7 +433,7 @@ function collectTaskStats(overview, jobs) {
   }
   for (const event of overview.events) {
     if (!latestJobs.has(event.task_id) && ["MISSION_TRIAGE_SUMMARY", "AUTONOMOUS_AGENT_SUMMARY",
-      "TRIAL_JOB_SUMMARY", "JOB_COMPLETED"].includes(event.kind)) {
+      "FREE_AGENT_REPORT", "TRIAL_JOB_SUMMARY", "JOB_COMPLETED"].includes(event.kind)) {
       latestJobs.set(event.task_id, { result: eventPayload(event.payload) });
     }
   }
@@ -401,9 +514,13 @@ function renderOverview(data) {
     const top = el("div", null, "card-top");
     top.append(el("h3", task.name, "card-title"), riskTag(task), taskBadge(task));
     const latest = latestJobs.get(task.task_id);
-    const reason = jobWarning(latest) ? "取证中断" : latest?.error || latest?.message || task.state_reason || label(task.state);
+    const info = jobDelivery(latest);
+    const reason = info ? info.lines[1] : jobWarning(latest) ? "取证中断"
+      : latest?.error || latest?.message || task.state_reason || label(task.state);
     const created = new Date(task.created_at).toLocaleString("zh-CN");
     card.append(top, el("small", `创建于 ${created} · 状态说明：${reason}`));
+    if (info) card.append(deliveryCard(info));
+    card.append(deliveryDetails(task.task_id));
     card.append(el("span", shortId(task.task_id), "mono-id"), taskReportSummary(task.task_id));
 
     const progress = el("div");
@@ -976,18 +1093,56 @@ function syncReviewToggle() {
     ? "全部展开" : "全部收起";
 }
 
+function updateWelcomePending(total) {
+  const count = welcome.querySelector("#welcome-inbox");
+  count.textContent = String(total);
+  count.classList.toggle("pending", total > 0);
+  welcome.querySelector("#welcome-note").textContent = total
+    ? "当前范围有 " + total + " 项记录待核对。"
+    : taskNames.size ? "当前筛选范围暂无待审事项。" : "从一段对话开始，或打开引导了解工作流程。";
+}
+
 function filterReviews() {
   const term = $("review-search").value.trim().toLowerCase();
   const groups = $("inbox-items").querySelectorAll(".review-group");
+  const id = $("review-task").value;
+  const hide = $("review-hide-demo").checked;
   let hits = 0;
+  let total = 0;
   for (const group of groups) {
-    group.hidden = !group.dataset.search.includes(term);
-    if (!group.hidden) hits++;
+    group.hidden = (hide && group.dataset.demo === "true") ||
+      (!!id && group.dataset.task !== id) || !group.dataset.search.includes(term);
+    if (!group.hidden) {
+      hits++;
+      total += Number(group.dataset.pending);
+    }
   }
+  $("review-summary").textContent = hits + " 个任务 · " + total + " 项待处理";
+  $("count-inbox").textContent = String(total);
+  updateWelcomePending(total);
   $("review-empty").hidden = !groups.length || hits > 0;
   syncReviewToggle();
+  return total;
 }
 
+function syncReviewOptions(selected) {
+  const select = $("review-task");
+  select.replaceChildren(taskOption("全部任务", ""));
+  for (const [id, name] of taskNames) {
+    const demo = demoReviews.has(id);
+    if (demo && $("review-hide-demo").checked) continue;
+    select.append(taskOption((demo ? "[演示] " : "") + name + " · " + shortId(id), id));
+  }
+  select.value = selected;
+  if (!select.value) select.value = "";
+}
+
+const demoReviews = new Set();
+$("review-task").addEventListener("change", filterReviews);
+$("review-hide-demo").addEventListener("change", () => {
+  syncReviewOptions($("review-task").value);
+  filterReviews();
+});
 $("review-search").addEventListener("input", filterReviews);
 $("review-toggle").addEventListener("click", () => {
   const headers = $("inbox-items").querySelectorAll(".review-group:not([hidden]) .review-heading");
@@ -1006,8 +1161,20 @@ function renderInbox(data) {
   }
   container.replaceChildren();
   reviewTargets.clear();
+  demoReviews.clear();
+  for (const [id] of taskNames) if (isDemo({ task_id: id })) demoReviews.add(id);
+  for (const group of data.task_groups) {
+    if ((group.target_hosts || []).some(target => isDemo({ task_id: group.task_id, target })) ||
+        [...(group.findings || []), ...(group.indeterminate_findings || [])].some(isDemo)) {
+      demoReviews.add(group.task_id);
+    }
+  }
+  syncReviewOptions($("review-task").value);
   for (const [index, group] of data.task_groups.entries()) {
     const section = el("section", null, "review-group");
+    section.dataset.task = group.task_id;
+    section.dataset.pending = group.pending_count;
+    section.dataset.demo = String(demoReviews.has(group.task_id));
     stagger(section, index);
     const header = el("button", null, "review-heading");
     header.type = "button";
@@ -1016,7 +1183,8 @@ function renderInbox(data) {
     panel.id = "review-panel-" + index;
     header.setAttribute("aria-controls", panel.id);
     const info = el("span", null, "review-info");
-    info.append(el("strong", group.task_name), badge(group.task_state));
+    info.append(el("strong", (demoReviews.has(group.task_id) ? "[演示] " : "") + group.task_name),
+      taskBadge({ task_id: group.task_id, state: group.task_state }));
     for (const host of group.target_hosts || []) info.append(el("span", host, "host-chip"));
     const urgent = group.findings || [];
     const uncertain = group.indeterminate_findings || [];
@@ -1052,8 +1220,8 @@ function renderInbox(data) {
     setGroupOpen(header, openGroups.has(group.task_id), false);
     container.append(section);
   }
-  filterReviews();
   if (!container.children.length) empty(container, "所有任务已核对完毕，暂无待处理事项。");
+  return filterReviews();
 }
 
 function renderReviewItems(container, data) {
@@ -1226,9 +1394,9 @@ async function refresh() {
   renderOverview(overview);
   renderJobsPanel(jobsData.jobs || []);
   renderFindings();
-  renderInbox(inbox);
+  const pending = renderInbox(inbox);
   renderEval(evaluation);
-  updateCounts(overview, inbox, evaluation);
+  updateCounts(overview, pending, evaluation);
   movePill(navigation);
   renderRuntimeAndSelectors(overview);
   await refreshSessions();
@@ -1251,7 +1419,7 @@ function eventSummary(kind, payload) {
   if (kind === "COVERAGE_NOTE") return [data.asset_key, label(data.result, "已记录检查范围")].filter(Boolean).join(" · ");
   if (kind === "HUMAN_RESOLUTION") return label(data.decision, "已记录核查意见");
   if (kind === "CHAT_TURN") return "已保存一轮对话";
-  return fallbackText(data) || formatJobResultSummary(data) || label(data.status, "已保存记录");
+  return delivery(data)?.title || fallbackText(data) || formatJobResultSummary(data) || label(data.status, "已保存记录");
 }
 
 function formatJobResultSummary(result) {
@@ -1283,6 +1451,8 @@ const STAGES = {
 };
 
 function stageText(job) {
+  const info = jobDelivery(job);
+  if (info) return info.title;
   if (jobWarning(job)) return "取证中断";
   const key = isActive(job) ? job.stage : job.status.toLowerCase();
   return Object.hasOwn(STAGES, key) ? STAGES[key] : label(job.status);
@@ -1338,9 +1508,10 @@ function renderJobsPanel(jobs) {
     const card = el("article", null, "panel-card job-card");
     card.classList.toggle("working", isActive(job));
     const top = el("div", null, "card-top");
+    const info = jobDelivery(job);
     top.append(
       el("strong", `${label(job.kind, "后台作业")} · ${taskNames.get(job.task_id) || shortId(job.task_id)}`),
-      jobWarning(job) ? el("span", jobWarning(job), "fallback-alert") : badge(job.status)
+      info ? outcomeBadge(info) : jobWarning(job) ? el("span", jobWarning(job), "fallback-alert") : badge(job.status)
     );
     const bar = el("progress");
     bar.className = "job-progress";
@@ -1378,7 +1549,10 @@ function renderJobsPanel(jobs) {
     const details = technical(job);
     details.dataset.job = job.job_id;
     details.open = expanded.has(job.job_id);
-    card.append(top, bar, msgNode, row, details);
+    card.append(top, bar);
+    if (info) card.append(deliveryCard(info));
+    else card.append(msgNode);
+    card.append(row, details);
     panel.append(card);
   }
 }
@@ -1720,13 +1894,14 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
   const older = el("ol", null, "timeline");
   const heading = el("summary");
   earlier.append(heading, older);
-  const results = el("p", null, "chat-text");
+  const results = el("div", null, "chat-text");
   const details = technical(job);
   const stages = new Map();
   let steps = [];
   function paint(cur, warning = "") {
-    statusBadge.textContent = jobWarning(cur) || label(cur.status);
-    statusBadge.className = jobWarning(cur) ? "fallback-alert" : "badge " + cur.status;
+    const info = jobDelivery(cur);
+    statusBadge.textContent = info?.title || jobWarning(cur) || label(cur.status);
+    statusBadge.className = info ? "delivery-tag " + info.tone : jobWarning(cur) ? "fallback-alert" : "badge " + cur.status;
     card.classList.toggle("working", isActive(cur));
     const percent = el("span", null, "job-percent");
     smoothProgress(bar, bar.value, cur.progress ?? 0, percent);
@@ -1745,7 +1920,8 @@ async function trackJobInChat(container, job, taskId, params, origin, index) {
     heading.textContent = `早期步骤（${split}）`;
     older.replaceChildren(...lines.slice(0, split).map((text) => el("li", text)));
     timeline.replaceChildren(...lines.slice(split).map((text) => el("li", text)));
-    results.textContent = formatJobResultSummary(cur.result || cur.summary);
+    if (info) results.replaceChildren(deliveryCard(info));
+    else results.textContent = formatJobResultSummary(cur.result || cur.summary);
     details.querySelector("pre").textContent = JSON.stringify({ job: cur, steps }, null, 2);
   }
 
@@ -2203,6 +2379,7 @@ function commands() {
     } });
   }
   for (const [key, item] of reviewTargets) {
+    if (item.header.closest(".review-group").hidden) continue;
     actions.push({ title: item.title, kind: "待审", subtitle: item.task, keywords: key, run: () => {
       const target = reviewTargets.get(key);
       if (!target) return notice("该记录已不在待审列表。");
@@ -2458,6 +2635,9 @@ if ($("chat-quick-chips")) {
 if ($("chat-task-select")) {
   $("chat-task-select").addEventListener("change", () => {
     syncFindingSelect();
+    syncReviewOptions($("chat-task-select").value);
+    $("review-search").value = "";
+    filterReviews();
   });
 }
 
