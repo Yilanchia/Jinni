@@ -111,6 +111,7 @@ class _ExchangeRecord:
     timing_ms: int
     error_class: str = ""
     block_reason: str = ""
+    session_cookie_captured: bool = False
 
     @property
     def is_http_exchange(self) -> bool:
@@ -179,6 +180,7 @@ class _RunContextState:
     seen_fps: set[str] = field(default_factory=set)
     baseline_equivalent_count: int = 0
     policy_denied_counts: dict[str, int] = field(default_factory=dict)
+    session_gen: int = 0
     delivered_report: dict[str, Any] | None = None
 
 
@@ -644,7 +646,7 @@ class FreeAgentToolbox:
 
     def _resolve_principal(self, raw_principal: Any) -> str:
         name = str(raw_principal or "anon").strip().lower() or "anon"
-        allowed = {"anon", *(p.principal for p in self._state.principals.principals)}
+        allowed = {"anon", "session", *(p.principal for p in self._state.principals.principals)}
         if name not in allowed:
             raise ValueError(f"unknown auth_profile {name!r}; allowed: {sorted(allowed)}")
         return name
@@ -728,10 +730,11 @@ class FreeAgentToolbox:
         if self._check_cancelled is not None:
             self._check_cancelled()
 
-        # 精确重复检测（基准探测除外）
+        # 精确重复检测（基准探测除外；session 主体随 session_gen 刷新缓存键）
         body_hash = hashlib.sha256((body_b64 or "").encode("ascii")).hexdigest()[:16]
+        sess_tag = self._state.session_gen if auth_profile == "session" else 0
         repeat_key = hashlib.sha256(
-            f"{method}|{url}|{auth_profile}|{body_hash}".encode()
+            f"{method}|{url}|{auth_profile}|{sess_tag}|{body_hash}".encode()
         ).hexdigest()[:24]
         if not is_baseline_probe and repeat_key in self._state.repeat_cache:
             prev_eid = self._state.repeat_cache[repeat_key]
@@ -885,6 +888,14 @@ class FreeAgentToolbox:
 
         ev_id = exec_rcp.evidence_id or f"ev_loc_{seq}"
         err_cls = str(exec_rcp.response_headers_sanitized.get("x-jinni-transport-error") or "")
+        sess_captured = (
+            str(exec_rcp.response_headers_sanitized.get("x-jinni-session-captured") or "")
+            .strip()
+            .lower()
+            == "true"
+        )
+        if sess_captured:
+            self._state.session_gen += 1
         ex = _ExchangeRecord(
             evidence_id=ev_id,
             artifact_id=art_ref,
@@ -903,11 +914,13 @@ class FreeAgentToolbox:
             timing_ms=exec_rcp.elapsed_ms,
             error_class=err_cls,
             block_reason=exec_rcp.block_reason.value if exec_rcp.block_reason else "",
+            session_cookie_captured=sess_captured,
         )
         self._state.exchanges[ev_id] = ex
         self._state.exchange_order.append(ev_id)
         if not is_baseline_probe:
-            self._state.repeat_cache[repeat_key] = ev_id
+            if exec_rcp.outcome in (Outcome.OK, Outcome.UPSTREAM_ERROR):
+                self._state.repeat_cache[repeat_key] = ev_id
             if ex.status is not None:
                 sk = str(ex.status)
                 self._state.status_histogram[sk] = self._state.status_histogram.get(sk, 0) + 1
@@ -1061,6 +1074,24 @@ class FreeAgentToolbox:
                 False,
             )
 
+        if ex.block_reason == PolicyBlock.CREDENTIAL_NOT_FOUND.value:
+            hint_msg = (
+                "尚未捕获到登录态 Cookie，请先用 auth_profile='anon' 发起登录请求"
+                if principal == "session"
+                else f"未配置主体 {principal!r} 的凭据，请改用 auth_profile='anon'"
+            )
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="POLICY_DENIED",
+                    message=f"主体 {principal!r} 缺少可用会话凭据 ({ex.block_reason})",
+                    hint=hint_msg,
+                    evidence_id=ex.evidence_id,
+                ),
+                False,
+            )
+
         if ex.outcome == Outcome.TRANSPORT_ERROR.value:
             return (
                 self._error_envelope(
@@ -1079,13 +1110,15 @@ class FreeAgentToolbox:
             warnings.append("baseline_equivalent")
         novelty = f"duplicate_of:{dup_id}" if dup_id else "new"
         has_new_signal = False
-        if dup_id is None and ex.fingerprint is not None:
+        if ex.fingerprint and ex.fingerprint.fp and dup_id is None:
             fp_key = f"{ex.status}:{ex.location or ''}:{ex.fingerprint.fp}"
             if fp_key not in self._state.seen_fps:
                 self._state.seen_fps.add(fp_key)
                 has_new_signal = not ex.is_baseline
             elif ex.is_baseline:
                 novelty = "baseline_equivalent"
+        if ex.session_cookie_captured:
+            has_new_signal = True
 
         res = {
             "request": {
@@ -1094,6 +1127,7 @@ class FreeAgentToolbox:
                 "auth_profile": ex.auth_profile,
             },
             "status": ex.status,
+            "session_cookie_captured": ex.session_cookie_captured,
             "redirect": {
                 "location": ex.location,
                 "redirect_to_dir": bool(
@@ -1837,9 +1871,12 @@ class FreeAgentContextBuilder:
             "deliver_report 必须单独调用且只能基于 record_finding 核验通过的发现。\n"
             "2. 未知路径探测优先使用 batch_probe（支持 common_dirs_and_leaks / api_common 字典），"
             "重点关注 301/302 目录跳转（如 /.git -> /.git/）及与软404基线不同的响应。\n"
-            "3. 需要构造/检验字符黑名单或编解码时使用 local_transform；"
+            "3. 发现登录/提交表单可直接用 http_request(method='POST', body={'kind':'form', ...}) "
+            "提交；若返回 session_cookie_captured=true，后续请求受保护页面（如 redirect.location）"
+            "传 auth_profile='session' 即可自动携带网关捕获的 Cookie。\n"
+            "4. 需要构造/检验字符黑名单或编解码时使用 local_transform；"
             "大正文用 read_artifact 精读。\n"
-            "4. 将关键结论与排除面写入 update_notes 避免上下文压缩遗忘；"
+            "5. 将关键结论与排除面写入 update_notes 避免上下文压缩遗忘；"
             "卡住缺凭据或写审批时如实交付 BLOCKED_NEEDS_INPUT。"
         )
 

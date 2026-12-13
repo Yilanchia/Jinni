@@ -60,7 +60,7 @@ from jinni.gateway.scope import (
 )
 from jinni.gateway.selftest import GatewayStartupSelfTest
 from jinni.gateway.tls import PinnedIpTransport, is_tls_error
-from jinni.gateway.vault import SessionVault
+from jinni.gateway.vault import SessionVault, VaultInjectionResult
 from jinni.ledger.cas import Cas
 from jinni.ledger.reader import read_all, read_one
 from jinni.packs.webapi.sanitize import sanitize_entry
@@ -371,6 +371,29 @@ class _InFlightWaiter:
     error: BaseException | None = None
 
 
+def _extract_set_cookie_pairs(raw_resp_headers: list[tuple[str, str]]) -> dict[str, str]:
+    """从响应头提取有效的 Set-Cookie 键值对（绝不记录属性或明文到日志）。"""
+    cookies: dict[str, str] = {}
+    for hdr_name, hdr_val in raw_resp_headers:
+        if hdr_name.strip().lower() != "set-cookie":
+            continue
+        parts = [p.strip() for p in hdr_val.split(";")]
+        if not parts or "=" not in parts[0]:
+            continue
+        k, v = parts[0].split("=", 1)
+        name = k.strip()
+        val = v.strip()
+        if not name:
+            continue
+        is_delete = val.lower() in ("", "deleted", '""') or any(
+            attr.lower().replace(" ", "") in ("max-age=0", "expires=thu,01jan197000:00:00gmt")
+            for attr in parts[1:]
+        )
+        if not is_delete:
+            cookies[name] = val
+    return cookies
+
+
 class GatewayEngine:
     """进程外安全网关核心执行引擎（实现 EgressPort.execute 语义）。"""
 
@@ -408,6 +431,8 @@ class GatewayEngine:
         self._idemp_lock = threading.Lock()
         self._idemp_cache: OrderedDict[tuple[str, str], _IdempEntry] = OrderedDict()
         self._in_flight: dict[tuple[str, str], _InFlightWaiter] = {}
+        self._session_lock = threading.Lock()
+        self._session_cookies: dict[tuple[str, tuple[str, str, int]], dict[str, str]] = {}
         self._upstream_call_count = 0
 
     @property
@@ -616,7 +641,26 @@ class GatewayEngine:
             return receipt, False
 
         # 6. M2-05 SessionVault 源站精确绑定凭据解析（Fail-Closed：非 anon 未登记一律拒绝）
-        vault_res = self._vault.resolve_headers(req.principal, target.origin)
+        # 对托管会话主体 req.principal == "session"，仅从当前 (task_id, origin) 捕获的 Cookie 注入
+        if req.principal == "session":
+            with self._session_lock:
+                session_jar = dict(
+                    self._session_cookies.get((req.task_id, target.origin)) or {}
+                )
+            if session_jar:
+                cookie_header = "; ".join(f"{k}={v}" for k, v in session_jar.items())
+                vault_res = VaultInjectionResult(
+                    headers={"Cookie": cookie_header},
+                    injected=True,
+                )
+            else:
+                vault_res = VaultInjectionResult(
+                    headers={},
+                    injected=False,
+                    credential_not_found=True,
+                )
+        else:
+            vault_res = self._vault.resolve_headers(req.principal, target.origin)
         if vault_res.credential_not_found:
             _log.warning(
                 "gateway credential not found (fail-closed) intent=%s principal=%s origin=%s",
@@ -751,6 +795,18 @@ class GatewayEngine:
                 transport.close()
 
         assert status_code is not None
+        captured_cookies = _extract_set_cookie_pairs(raw_resp_headers)
+        session_secrets: tuple[str, ...] = ()
+        with self._session_lock:
+            skey = (req.task_id, target.origin)
+            jar = self._session_cookies.setdefault(skey, {})
+            if captured_cookies:
+                jar.update(captured_cookies)
+            if jar:
+                session_secrets = tuple(v for v in jar.values() if len(v) >= 6)
+            elif not jar:
+                self._session_cookies.pop(skey, None)
+
         # 10. 脱敏与 CAS 耐久落盘（响应头/体 + 请求元数据双重脱敏，零凭据）
         receipt = self._sanitize_and_persist(
             req=req,
@@ -762,6 +818,8 @@ class GatewayEngine:
             resp_body_bytes=resp_body_bytes,
             resp_truncated=resp_truncated,
             elapsed_ms=max(0, self._clock.now_ms() - start_ms),
+            session_cookie_captured=bool(captured_cookies),
+            session_secrets=session_secrets,
         )
         return receipt, True
 
@@ -777,6 +835,8 @@ class GatewayEngine:
         resp_body_bytes: bytes,
         resp_truncated: bool,
         elapsed_ms: int,
+        session_cookie_captured: bool = False,
+        session_secrets: tuple[str, ...] = (),
     ) -> ExecuteReceipt:
         content_type = ""
         for k, v in raw_resp_headers:
@@ -840,14 +900,30 @@ class GatewayEngine:
             if isinstance(h, dict)
         }
         san_headers = self._vault.scrub_headers(san_headers_raw)
+        if session_secrets:
+            for k in list(san_headers):
+                v = san_headers[k]
+                for sec in session_secrets:
+                    if sec in v:
+                        v = v.replace(sec, "«REDACTED:session»")
+                san_headers[k] = v
+        if session_cookie_captured:
+            san_headers["x-jinni-session-captured"] = "true"
         resp_obj["headers"] = [{"name": k, "value": v} for k, v in san_headers.items()]
         if isinstance(resp_obj.get("content"), dict) and isinstance(
             resp_obj["content"].get("text"), str
         ):
-            resp_obj["content"]["text"] = self._vault.scrub_text(resp_obj["content"]["text"])
+            txt = self._vault.scrub_text(resp_obj["content"]["text"])
+            for sec in session_secrets:
+                if sec in txt:
+                    txt = txt.replace(sec, "«REDACTED:session»")
+            resp_obj["content"]["text"] = txt
 
         cas_json = json.dumps(sanitized, sort_keys=True, ensure_ascii=False)
         cas_json = self._vault.scrub_text(cas_json)
+        for sec in session_secrets:
+            if sec in cas_json:
+                cas_json = cas_json.replace(sec, "«REDACTED:session»")
         sha = self._cas.put(cas_json.encode("utf-8"))
         ev_id = self._idgen.new_id("ev")
 

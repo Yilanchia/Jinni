@@ -62,10 +62,11 @@ _CHAT_SYSTEM_PROMPT = (
     '"program_name": "<name>", "authorized_by": "local-operator", "max_rps": 3.0}\n'
     '   - "run_trial": params={"task_id": "<task_id>", "scheme": "https"|"http"}\n'
     '   - "run_autonomous": params={"task_id": "<task_id>", "scheme": "https"|"http"}\n'
-    "当用户提到授权目标网址（可直接附带 https://... 或域名）或本地代码库并希望测试、扫描或托管时，"
-    "优先直接对话收敛，不要让用户繁琐手动填表；请生成清晰的《一键托管计划单》并附带"
-    " `launch_mission` 动作卡（填入规范化 `target_host`、`scheme` 与 `focus_hint`）"
-    "供用户点击确认后自动建项、域内自动只读发现并托管执行（不要声称已经开始发包）。\n"
+    "当用户提到授权在线网址（可直接附带 https://... 或域名）要求测试、扫描、找洞、拿 flag 或托管"
+    "且无本地源码目录时，默认务必生成 `mission_type=\"free_autonomous\"` + "
+    "`policy_profile=\"sandbox_full\"`（模型全主导自主循环，支持目录字典、表单 POST 与会话保持）；"
+    "若用户明确要求线上生产只读 SRC 合规审计，设 `policy_profile=\"production_strict\"`；"
+    "仅在提供了本地源码目录时使用 `source_audit` 或 `greybox_autonomous`。\n"
     "输出篇幅要求：回复务必重点先行、精炼易读（通常控制在 400 字以内，条理分明地列 2~4 条要点），"
     "切忌大段铺陈导致输出被截断；所有 JSON 键必须完整闭合。\n"
     "请严格输出单个 JSON 对象（不要加多余前缀）：\n"
@@ -432,6 +433,12 @@ def _detect_mission_intent(message: str) -> dict[str, Any] | None:
             "帮我看看",
             "检查一下",
             "分析一下",
+            "打一下",
+            "帮我打",
+            "跑一下",
+            "找洞",
+            "漏洞",
+            "flag",
         )
     ):
         return None
@@ -480,7 +487,7 @@ def _detect_mission_intent(message: str) -> dict[str, Any] | None:
     elif source_dir:
         mission_type = "source_audit"
     else:
-        mission_type = "webapi_src"
+        mission_type = "free_autonomous"
 
     if not target_host:
         scheme = "http"
@@ -523,11 +530,18 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
     mission = _detect_mission_intent(message)
     if mission is not None:
         mtype = mission["mission_type"]
+        default_prins = ["user_a", "user_b"] if mtype == "source_audit" else []
         lines = [
-            "已为你生成**《立项与托管计划单》**（点击下方按钮授权后将自动建项并开始只读发现与后台托管）：",
-            f"- 作业模式：`{mtype}` · 任务名称：`{mission['task_name']}`",
+            "已为你生成**《立项与托管计划单》**（点击下方按钮授权后将自动建项并启动后台托管）：",
+            f"- 作业模式：`{mtype}`"
+            + (" · 档位：`sandbox_full`" if mtype == "free_autonomous" else "")
+            + f" · 任务名称：`{mission['task_name']}`",
             f"- 授权 Scope：`{mission['scheme']}://{mission['target_host']}`"
-            " · 测试主体：`user_a, user_b`（`shared_tenancy=NO`）",
+            + (
+                " · 测试主体：`user_a, user_b`（`shared_tenancy=NO`）"
+                if default_prins
+                else " · 会话模式：匿名起步（支持表单登录自动保持 `session`）"
+            ),
         ]
         if mission["source_dir"]:
             lines.append(
@@ -535,11 +549,17 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
                 f"（发现 **{mission['route_count']}** 条路由线索，"
                 f"其中 **{mission['missing_auth']}** 条疑似缺少鉴权）"
             )
-        if mtype in ("webapi_src", "greybox_autonomous"):
+        if mtype == "free_autonomous":
+            lines.append(
+                "- 自主执行引擎：由大模型主导探测战术，集成高频目录字典、301 信号高亮、"
+                "表单 POST 与网关会话 Cookie 保持（`max_rps=3.0`）。"
+            )
+        elif mtype in ("webapi_src", "greybox_autonomous"):
             lines.append(
                 "- 自动资产发现：建项后将先对首页/robots/OpenAPI/JS 自动做域内只读发现。"
             )
-        lines.append("- 安全边界：严格限速 `max_rps=3.0`，所有写操作强制挂起待人工审批。")
+        if mtype != "free_autonomous":
+            lines.append("- 安全边界：严格限速 `max_rps=3.0`，所有写操作强制挂起待人工审批。")
         return {
             "reply": "\n".join(lines),
             "suggested_actions": [
@@ -548,12 +568,13 @@ def deterministic_copilot_reply(message: str, ctx: dict[str, Any]) -> dict[str, 
                     "label": "确认授权并一键建项托管",
                     "params": {
                         "mission_type": mtype,
+                        "policy_profile": "sandbox_full",
                         "task_name": mission["task_name"],
                         "target_host": mission["target_host"],
                         "scheme": mission["scheme"],
                         "source_dir": mission["source_dir"],
                         "focus_hint": mission["focus_hint"],
-                        "principals": ["user_a", "user_b"],
+                        "principals": default_prins,
                         "shared_tenancy": "NO",
                         "program_name": mission["task_name"],
                         "authorized_by": "local-operator",
