@@ -1,5 +1,7 @@
 @echo off
 setlocal
+chcp 65001 >nul
+set "PYTHONUTF8=1"
 set "UV_LINK_MODE=copy"
 cd /d "%~dp0"
 where uv >nul 2>&1

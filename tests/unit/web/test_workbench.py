@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import socket
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,6 +15,7 @@ from jinni.common.clock import SystemClock
 from jinni.common.idgen import UlidIdGen
 from jinni.contracts.artifact import Artifact, SpanRef
 from jinni.kernel.orchestrator import register_artifact
+from jinni.ledger.db import init_db
 from jinni.ledger.reader import read_all, read_one
 from jinni.ledger.writer import Writer
 from jinni.web.demo import seed_demo
@@ -770,3 +772,188 @@ def test_workbench_export_src_report_and_canary_blocking(workspace):
             assert blocked.status_code == 500
             assert secret not in blocked.text
             assert "credential check" in blocked.json()["detail"]
+
+
+def test_csrf_error_mentions_required_header_and_job_status_classification(tmp_path: Path) -> None:
+    import time
+
+    from jinni.web.jobs import JobHandle, JobManager
+
+    with client_for(tmp_path) as client:
+        resp = client.post("/api/eval")
+        assert resp.status_code == 403
+        assert "X-Jinni-Action: local-workbench" in resp.json()["detail"]
+
+    db = tmp_path / "jobs_outcome.db"
+    init_db(db)
+    with Writer(db) as w:
+        w.run(
+            lambda c: c.execute(
+                "INSERT INTO tasks(task_id,name,state,scope_json,created_at,updated_at)"
+                " VALUES ('tsk_cls','cls-test','RUNNING','{}',1000,1000)"
+            )
+        )
+
+    mgr = JobManager(db)
+    try:
+        def fallback_runner(_handle: JobHandle) -> dict[str, Any]:
+            return {"audit_mode": "offline_fallback", "fallback_reason": "empty llm body"}
+
+        def blocked_runner(_handle: JobHandle) -> dict[str, Any]:
+            return {
+                "outcome": "BLOCKED_NEEDS_INPUT",
+                "blocker": {"code": "APPROVAL_REQUIRED", "detail": "需要人工批准写操作"},
+            }
+
+        j_deg = mgr.submit("tsk_cls", "free_autonomous", fallback_runner)
+        j_blk = mgr.submit("tsk_cls", "free_autonomous", blocked_runner)
+
+        cur_deg = None
+        cur_blk = None
+        for _ in range(50):
+            cur_deg = mgr.get(j_deg["job_id"])
+            cur_blk = mgr.get(j_blk["job_id"])
+            if (
+                cur_deg is not None
+                and cur_blk is not None
+                and cur_deg["status"] == "DEGRADED"
+                and cur_blk["status"] == "BLOCKED"
+            ):
+                break
+            time.sleep(0.02)
+
+        assert cur_deg is not None and cur_deg["status"] == "DEGRADED"
+        assert "empty llm body" in cur_deg["message"]
+        assert cur_blk is not None and cur_blk["status"] == "BLOCKED"
+        assert "需要人工批准写操作" in cur_blk["message"]
+
+        kinds = [
+            r["kind"]
+            for r in read_all(
+                db, "SELECT kind FROM events WHERE task_id='tsk_cls' ORDER BY event_id"
+            )
+        ]
+        assert "JOB_DEGRADED" in kinds
+        assert "JOB_BLOCKED" in kinds
+    finally:
+        mgr.shutdown(wait=True)
+
+
+def test_job_hint_and_artifact_full_view_and_ui_safety(workspace) -> None:
+    import threading
+    import time
+
+    from jinni.web.jobs import JobHandle, JobManager
+
+    root, tid = workspace
+    big_text = "LINE-" + ("A" * 2500) + "-END"
+    span_ok = inject_text(root, tid, big_text, sanitized=True)
+    span_raw = inject_text(root, tid, "secret-raw-unredacted", sanitized=False)
+
+    with client_for(root) as client:
+        # 1. 全文读取仅返回已脱敏 artifact，拒绝未脱敏或跨任务 artifact
+        r_ok = client.get(f"/api/tasks/{tid}/artifacts/{span_ok.artifact_id}")
+        assert r_ok.status_code == 200
+        d_ok = r_ok.json()
+        assert d_ok["artifact_id"] == span_ok.artifact_id
+        assert d_ok["content"] == big_text
+        assert d_ok["truncated"] is False
+
+        r_raw = client.get(f"/api/tasks/{tid}/artifacts/{span_raw.artifact_id}")
+        assert r_raw.status_code == 404
+        assert client.get(f"/api/tasks/tsk_NOPE/artifacts/{span_ok.artifact_id}").status_code == 404
+
+        # 2. UI 脚本包含新交互路由且严格无危险 DOM 写入
+        script = client.get("/static/workbench.js").text
+        assert "/hint" in script
+        assert "/artifacts/" in script
+        forbidden_dom = (
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+        )
+        for forbidden in forbidden_dom:
+            assert forbidden not in script
+
+    # 3. JobManager push_hint / drain_hints 与 /api/jobs/{id}/hint 端到端校验
+    db = root / "jinni.db"
+    mgr = JobManager(db)
+    started = threading.Event()
+    proceed = threading.Event()
+    drained_box: list[list[str]] = []
+    try:
+        def _runner(handle: JobHandle) -> dict[str, Any]:
+            started.set()
+            assert proceed.wait(timeout=2.0)
+            drained_box.append(handle.drain_hints())
+            return {"ok": True}
+
+        job = mgr.submit(tid, "free_autonomous", _runner)
+        assert started.wait(timeout=2.0)
+        assert mgr.push_hint(job["job_id"], "试试 /.git") is True
+        proceed.set()
+
+        for _ in range(50):
+            cur = mgr.get(job["job_id"])
+            if cur is not None and cur["status"] == "COMPLETED":
+                break
+            time.sleep(0.02)
+        assert drained_box == [["试试 /.git"]]
+        # 终态任务拒绝追加提示
+        assert mgr.push_hint(job["job_id"], "too late") is False
+    finally:
+        mgr.shutdown(wait=True)
+
+    # 4. HTTP 路由测试：不存在 job 返 404，运行中 job 返 200
+    with client_for(root) as client:
+        assert (
+            client.post(
+                "/api/jobs/job_missing/hint",
+                headers=HEADERS,
+                json={"hint": "hi"},
+            ).status_code
+            == 404
+        )
+
+
+def test_task_events_and_diagnostic_bundle_and_canary_guard(workspace) -> None:
+    root, tid = workspace
+    with client_for(root) as client:
+        ev_resp = client.get(f"/api/tasks/{tid}/events?limit=10")
+        assert ev_resp.status_code == 200
+        ev_data = ev_resp.json()
+        assert ev_data["task_id"] == tid
+        assert ev_data["count"] == len(ev_data["events"])
+        assert ev_data["count"] >= 1
+        assert client.get("/api/tasks/tsk_NOPE/events").status_code == 404
+
+        diag_resp = client.get(f"/api/tasks/{tid}/diagnostic-bundle")
+        assert diag_resp.status_code == 200
+        diag = diag_resp.json()
+        assert diag["schema"] == "jinni.diagnostic.v1"
+        assert diag["task"]["task_id"] == tid
+        assert isinstance(diag["intent_counts"], dict)
+        assert isinstance(diag["events"], list) and len(diag["events"]) >= 1
+        assert client.get("/api/tasks/tsk_NOPE/diagnostic-bundle").status_code == 404
+
+        script = client.get("/static/workbench.js").text
+        assert "/diagnostic-bundle" in script
+        assert "/events?limit=" in script
+        for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+            assert unsafe not in script
+
+    secret = "diag-bundle-canary-secret"
+    with Writer(root / "jinni.db") as writer:
+        writer.run(
+            lambda conn: conn.execute(
+                "INSERT INTO events(task_id,ts,kind,ref_id,payload) VALUES (?,?,?,?,?)",
+                (tid, 9999999, "DIAG_TEST", tid, json.dumps({"leak": secret})),
+            )
+        )
+    with client_for(root, canaries=(secret,)) as client:
+        blocked = client.get(f"/api/tasks/{tid}/diagnostic-bundle")
+        assert blocked.status_code == 500
+        assert secret not in blocked.text
+        assert "credential check" in blocked.json()["detail"]

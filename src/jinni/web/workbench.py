@@ -192,7 +192,15 @@ def create_app(
             )
             or request.headers.get("sec-fetch-site") == "cross-site"
         ):
-            response = checked({"detail": "Same-origin action header required"}, 403)
+            response = checked(
+                {
+                    "detail": (
+                        "Same-origin action header required "
+                        "(send header 'X-Jinni-Action: local-workbench')"
+                    )
+                },
+                403,
+            )
         else:
             try:
                 response = await call_next(request)
@@ -548,6 +556,95 @@ def create_app(
             return checked({"task_id": task_id, "report": None})
         return checked({"task_id": task_id, "report": json.loads(str(ev_row["payload"]))})
 
+    def _decode_event_rows(rows: list[Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            raw_p = str(r["payload"] or "")
+            parsed_p: Any = raw_p
+            if raw_p:
+                with contextlib.suppress(ValueError, TypeError):
+                    parsed_p = json.loads(raw_p)
+            out.append(
+                {
+                    "event_id": int(r["event_id"]),
+                    "ts": int(r["ts"]),
+                    "kind": str(r["kind"]),
+                    "ref_id": str(r["ref_id"]) if r["ref_id"] is not None else None,
+                    "payload": parsed_p,
+                }
+            )
+        return out
+
+    @app.get("/api/tasks/{task_id}/events")
+    def get_task_events(
+        task_id: str,
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> Response:
+        task_row = read_one(db, "SELECT task_id FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        rows = read_all(
+            db,
+            "SELECT event_id, ts, kind, ref_id, payload FROM events "
+            "WHERE task_id=? ORDER BY event_id DESC LIMIT ?",
+            (task_id, limit),
+        )
+        items = _decode_event_rows(rows)
+        return checked({"task_id": task_id, "count": len(items), "events": items})
+
+    @app.get("/api/tasks/{task_id}/diagnostic-bundle")
+    def get_task_diagnostic_bundle(task_id: str) -> Response:
+        task_row = read_one(
+            db,
+            "SELECT task_id, name, state, scope_json, created_at, updated_at "
+            "FROM tasks WHERE task_id=?",
+            (task_id,),
+        )
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        scope_val: Any = {}
+        with contextlib.suppress(ValueError, TypeError):
+            scope_val = json.loads(str(task_row["scope_json"] or "{}"))
+        intent_rows = read_all(
+            db,
+            "SELECT status, COUNT(*) AS cnt FROM step_intents WHERE task_id=? GROUP BY status",
+            (task_id,),
+        )
+        intent_counts = {str(r["status"]): int(r["cnt"]) for r in intent_rows}
+        rep_row = read_one(
+            db,
+            "SELECT payload FROM events WHERE task_id=? AND kind='FREE_AGENT_REPORT' "
+            "ORDER BY event_id DESC LIMIT 1",
+            (task_id,),
+        )
+        latest_free_report: Any = None
+        if rep_row is not None and rep_row["payload"]:
+            with contextlib.suppress(ValueError, TypeError):
+                latest_free_report = json.loads(str(rep_row["payload"]))
+        ev_rows = read_all(
+            db,
+            "SELECT event_id, ts, kind, ref_id, payload FROM events "
+            "WHERE task_id=? ORDER BY event_id DESC LIMIT 100",
+            (task_id,),
+        )
+        bundle = {
+            "schema": "jinni.diagnostic.v1",
+            "generated_at": SystemClock().now_ms(),
+            "task": {
+                "task_id": str(task_row["task_id"]),
+                "name": str(task_row["name"]),
+                "state": str(task_row["state"]),
+                "scope": scope_val,
+                "created_at": int(task_row["created_at"]),
+                "updated_at": int(task_row["updated_at"]),
+            },
+            "jobs": job_manager.list_jobs(task_id=task_id),
+            "intent_counts": intent_counts,
+            "latest_free_report": latest_free_report,
+            "events": _decode_event_rows(ev_rows),
+        }
+        return checked(bundle)
+
     @app.get("/api/findings")
     def findings(status: str | None = None, task_id: str | None = None) -> Response:
         records = findings_data()
@@ -774,6 +871,11 @@ def create_app(
             if not isinstance(body, dict):
                 raise ValueError("approval must be an object")
 
+            reason_val = body.get("reason")
+            approved_by_val = body.get("approved_by")
+            if not isinstance(reason_val, str) or not isinstance(approved_by_val, str):
+                raise ValueError("reason and approved_by must be strings")
+
             def execute() -> dict[str, Any]:
                 clock = SystemClock()
                 with actions, Writer(db) as writer:
@@ -784,8 +886,8 @@ def create_app(
                         UlidIdGen(clock),
                         task_id=task_id,
                         hypothesis_id=hypothesis_id,
-                        reason=body.get("reason"),
-                        approved_by=body.get("approved_by"),
+                        reason=reason_val,
+                        approved_by=approved_by_val,
                     ).model_dump(mode="json")
 
             result = await run_in_threadpool(execute)
@@ -869,6 +971,46 @@ def create_app(
             context = read_locator(db, cas, context_span.to_locator(), task_id=task_id)
             payload["context"] = context.model_dump(mode="json")
         return checked(payload)
+
+    @app.get("/api/tasks/{task_id}/artifacts/{artifact_id}")
+    def artifact_full_view(task_id: str, artifact_id: str) -> Response:
+        task_row = read_one(db, "SELECT task_id FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        clean_ref = artifact_id.strip()
+        sha_cand = (
+            clean_ref.split(":", 1)[1].strip().lower()
+            if clean_ref.startswith("sha256:")
+            else clean_ref.lower()
+        )
+        row = read_one(
+            db,
+            "SELECT artifact_id, sha256, media_type, size_bytes FROM artifacts "
+            "WHERE task_id=? AND sanitized=1 AND (artifact_id=? OR sha256=?) "
+            "ORDER BY created_at DESC",
+            (task_id, clean_ref, sha_cand),
+        )
+        if row is None or not row["sha256"]:
+            raise HTTPException(404, "Sanitized artifact not found")
+        try:
+            raw_bytes = cas.get(str(row["sha256"]))
+        except (FileNotFoundError, KeyError, JinniError, ValueError):
+            raise HTTPException(404, "Artifact blob unavailable") from None
+        full_text = raw_bytes.decode("utf-8", errors="replace")
+        max_chars = 200_000
+        truncated = len(full_text) > max_chars
+        content = full_text[:max_chars] if truncated else full_text
+        return checked(
+            {
+                "task_id": task_id,
+                "artifact_id": str(row["artifact_id"]),
+                "sha256": str(row["sha256"]),
+                "media_type": str(row["media_type"] or "text/plain"),
+                "byte_size": int(row["size_bytes"] or len(raw_bytes)),
+                "truncated": truncated,
+                "content": content,
+            }
+        )
 
     @app.get("/api/eval")
     def eval_latest() -> Response:
@@ -1489,6 +1631,30 @@ def create_app(
             raise HTTPException(404, "Job not found")
         return checked({"job_id": job_id, "cancelled": job_manager.cancel(job_id)})
 
+    @app.post("/api/jobs/{job_id}/hint")
+    async def hint_job_route(job_id: str, request: Request) -> Response:
+        job = job_manager.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Job not found")
+        try:
+            raw = await request.body()
+            if len(raw) > 8000:
+                raise ValueError("hint payload too large")
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError("hint payload must be an object")
+            hint_text = body.get("hint")
+            if not isinstance(hint_text, str) or not hint_text.strip() or len(hint_text) > 500:
+                raise ValueError("hint must be a non-empty string (<= 500 chars)")
+            accepted = job_manager.push_hint(job_id, hint_text)
+        except CredentialLeakError:
+            raise HTTPException(400, "Hint blocked by credential check") from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if not accepted:
+            return checked({"job_id": job_id, "accepted": False}, 409)
+        return checked({"job_id": job_id, "accepted": True})
+
     @app.post("/api/missions/launch")
     async def launch_mission(request: Request) -> Response:
         from starlette.concurrency import run_in_threadpool
@@ -1714,6 +1880,7 @@ def create_app(
                                 canaries=all_canaries(),
                                 on_progress=handle.update,
                                 check_cancelled=handle.check_cancelled,
+                                drain_hints=handle.drain_hints,
                             )
                     else:
                         direct_gw = _build_builtin_direct_egress(
@@ -1737,6 +1904,7 @@ def create_app(
                             canaries=all_canaries(),
                             on_progress=handle.update,
                             check_cancelled=handle.check_cancelled,
+                            drain_hints=handle.drain_hints,
                         )
 
                     handle.check_cancelled()

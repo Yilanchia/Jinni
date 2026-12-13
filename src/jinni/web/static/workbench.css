@@ -449,7 +449,7 @@ progress::-webkit-progress-value {
   border-color: rgba(16, 185, 129, 0.28);
 }
 
-.NEEDS_HUMAN_INPUT {
+.NEEDS_HUMAN_INPUT, .BLOCKED {
   color: var(--amber);
   background: rgba(245, 158, 11, 0.08);
   border-color: rgba(245, 158, 11, 0.28);
@@ -467,7 +467,7 @@ progress::-webkit-progress-value {
   border-color: var(--border);
 }
 
-.UNKNOWN, .FAILED, .BUDGET_EXHAUSTED {
+.UNKNOWN, .FAILED, .DEGRADED, .BUDGET_EXHAUSTED {
   color: var(--rose);
   background: rgba(244, 63, 94, 0.08);
   border-color: rgba(244, 63, 94, 0.28);
@@ -1693,3 +1693,17 @@ body:has(dialog[open]) { overflow: hidden; }
 .review-tools label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
 #review-hide-demo { width: 16px; height: 16px; margin: 0; accent-color: var(--emerald); }
 .review-group[hidden] { display: none; }
+.hint-row { display: flex; gap: 8px; margin: 8px 0; align-items: center; }
+.hint-input { flex: 1 1 auto; min-width: 0; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); font: 400 13px/1.4 var(--sans); }
+.next-action-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 7px; margin: 6px 0; }
+.next-action-item small { display: block; color: var(--muted); margin-top: 2px; }
+.full-exchange { margin-top: 8px; }
+.full-exchange summary { font-size: 12px; color: var(--emerald); cursor: pointer; }
+.full-exchange-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-top: 8px; }
+.exchange-pane { border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; background: var(--bg); min-width: 0; }
+.exchange-pane h5 { margin: 0 0 6px; font-size: 12px; color: var(--muted); }
+.exchange-pane pre { max-height: 280px; overflow: auto; font-size: 12px; margin: 0; }
+.event-stream-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.event-stream-item { padding: 8px 10px; border: 1px solid var(--border); border-radius: 7px; margin: 6px 0; }
+.event-stream-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.event-stream-head small { color: var(--muted); }

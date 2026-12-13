@@ -17,8 +17,71 @@ from jinni.common.idgen import encode_ulid
 from jinni.ledger.writer import Writer
 from jinni.report.render import CredentialLeakError, assert_no_credentials
 
-JobStatus = Literal["QUEUED", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"]
-_TERMINAL_STATES: frozenset[str] = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
+JobStatus = Literal[
+    "QUEUED",
+    "RUNNING",
+    "COMPLETED",
+    "DEGRADED",
+    "BLOCKED",
+    "FAILED",
+    "CANCELLED",
+]
+_TERMINAL_STATES: frozenset[str] = frozenset(
+    {"COMPLETED", "DEGRADED", "BLOCKED", "FAILED", "CANCELLED"}
+)
+
+
+def _classify_job_outcome(res: dict[str, Any]) -> tuple[JobStatus, str, str, str | None]:
+    """根据 runner 返回摘要细分终态，防止降级或阻塞被误报为 COMPLETED。"""
+    payload = res.get("summary") if isinstance(res.get("summary"), dict) else res
+    if not isinstance(payload, dict):
+        payload = res
+    outcome = str(payload.get("outcome") or res.get("outcome") or "")
+    outcome_source = str(payload.get("outcome_source") or res.get("outcome_source") or "")
+    audit_mode = str(payload.get("audit_mode") or res.get("audit_mode") or "")
+    used_fallback = bool(payload.get("used_fallback") or res.get("used_fallback"))
+    degraded_flag = bool(payload.get("degraded") or res.get("degraded"))
+
+    if (
+        audit_mode == "offline_fallback"
+        or used_fallback
+        or degraded_flag
+        or outcome in ("DEGRADED_LLM", "DEGRADED_EGRESS")
+        or outcome_source in ("fallback", "degraded")
+    ):
+        reason = str(
+            payload.get("degraded_reason")
+            or payload.get("fallback_reason")
+            or res.get("degraded_reason")
+            or res.get("fallback_reason")
+            or payload.get("summary")
+            or res.get("summary")
+            or "模型或网络降级，本次取证未完整完成"
+        )[:200]
+        return ("DEGRADED", "degraded", reason, reason)
+
+    if outcome in ("BLOCKED_NEEDS_INPUT", "BLOCKED_NEED_APPROVAL"):
+        blocker = payload.get("blocker") or res.get("blocker")
+        detail = blocker.get("detail") if isinstance(blocker, dict) else None
+        reason = str(
+            detail
+            or payload.get("summary")
+            or res.get("summary")
+            or "任务已阻塞，等待补充输入或人工审批"
+        )[:200]
+        return ("BLOCKED", "blocked", reason, reason)
+
+    if outcome == "FAILED":
+        reason = str(
+            payload.get("summary")
+            or res.get("summary")
+            or payload.get("error")
+            or res.get("error")
+            or "托管执行失败"
+        )[:200]
+        return ("FAILED", "failed", reason, reason)
+
+    return ("COMPLETED", "completed", "托管执行已完成", None)
 
 
 class JobCancelledError(RuntimeError):
@@ -49,6 +112,9 @@ class JobHandle:
         self.check_cancelled()
         self._manager._update_progress(self.job_id, stage=stage, progress=progress, message=message)
 
+    def drain_hints(self) -> list[str]:
+        return self._manager.drain_hints(self.job_id)
+
 
 class JobManager:
     """有界线程池后台作业管理器（最多保留最近 100 条作业状态）。"""
@@ -67,6 +133,7 @@ class JobManager:
         self._lock = threading.Lock()
         self._jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._cancel_events: dict[str, threading.Event] = {}
+        self._hints: dict[str, list[str]] = {}
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, max_workers),
             thread_name_prefix="jinni-job",
@@ -143,9 +210,11 @@ class JobManager:
                 raise RuntimeError("JobManager is shut down")
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancel_ev
+            self._hints[job_id] = []
             while len(self._jobs) > self._max_history:
                 old_id, _ = self._jobs.popitem(last=False)
                 self._cancel_events.pop(old_id, None)
+                self._hints.pop(old_id, None)
             snapshot = dict(job)
 
         self._record_event(task_id, job_id, "JOB_QUEUED", {"job_id": job_id, "kind": kind})
@@ -182,21 +251,29 @@ class JobManager:
                 self._scan_obj(res)
                 if cancel_ev.is_set():
                     raise JobCancelledError("Job cancelled during execution")
+                final_status, final_stage, final_msg, final_err = _classify_job_outcome(res)
+                event_kind = {
+                    "COMPLETED": "JOB_COMPLETED",
+                    "DEGRADED": "JOB_DEGRADED",
+                    "BLOCKED": "JOB_BLOCKED",
+                    "FAILED": "JOB_FAILED",
+                }[final_status]
                 self._record_event(
                     task_id,
                     job_id,
-                    "JOB_COMPLETED",
+                    event_kind,
                     {"job_id": job_id, "kind": kind, "summary": res},
                 )
                 ts_ok = SystemClock().now_ms()
                 with self._lock:
                     cur = self._jobs.get(job_id)
                     if cur is not None:
-                        cur["status"] = "COMPLETED"
-                        cur["stage"] = "completed"
+                        cur["status"] = final_status
+                        cur["stage"] = final_stage
                         cur["progress"] = 100
-                        cur["message"] = "托管执行已完成"
+                        cur["message"] = final_msg
                         cur["result"] = res
+                        cur["error"] = final_err
                         cur["updated_at"] = ts_ok
             except JobCancelledError:
                 self._record_event(
@@ -277,6 +354,28 @@ class JobManager:
                 job["message"] = "已请求取消"
                 job["updated_at"] = SystemClock().now_ms()
             return True
+
+    def push_hint(self, job_id: str, hint: str) -> bool:
+        """为运行中的作业实时追加提示词，下一轮主循环消费。"""
+        text = str(hint or "").strip()[:500]
+        if not text:
+            raise ValueError("hint cannot be empty")
+        self._scan_obj(text)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job["status"] in _TERMINAL_STATES:
+                return False
+            self._hints.setdefault(job_id, []).append(text)
+            task_id = str(job["task_id"])
+        self._record_event(task_id, job_id, "JOB_HINT", {"job_id": job_id, "hint": text})
+        return True
+
+    def drain_hints(self, job_id: str) -> list[str]:
+        with self._lock:
+            items = list(self._hints.get(job_id, ()))
+            if job_id in self._hints:
+                self._hints[job_id] = []
+            return items
 
     def shutdown(self, *, wait: bool = True) -> None:
         with self._lock:

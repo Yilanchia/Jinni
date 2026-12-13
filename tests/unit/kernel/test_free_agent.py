@@ -591,3 +591,334 @@ def test_free_agent_truncation_ladder_hallucination_block_and_forced_delivery(
     assert rep["budget"]["duplicates_suppressed"] >= 1
     assert len(rep["findings"]) == 0
     assert len(rep["unverified_leads"]) == 1
+
+
+def test_free_agent_follow_redirects_scope_and_diff_vs_baseline(tmp_path: Path) -> None:
+    db, cas_dir, tid, scope, p_cfg = _init_free_task(tmp_path, host="app.test")
+    cas = Cas(cas_dir)
+    idgen = UlidIdGen(SystemClock())
+
+    class _RedirectAndDiffEgress:
+        def __init__(self) -> None:
+            self.reqs: list[ExecuteRequest] = []
+            self.item_calls = 0
+
+        def execute(self, req: ExecuteRequest) -> ExecuteReceipt:
+            self.reqs.append(req)
+            url = str(req.url)
+            if url.endswith("/login"):
+                sha = cas.put(b"redirecting")
+                return ExecuteReceipt(
+                    intent_id=req.intent_id,
+                    outcome=Outcome.OK,
+                    status_code=302,
+                    redirect_location="/dashboard",
+                    response_headers_sanitized={
+                        "location": "/dashboard",
+                        "x-jinni-session-captured": "true",
+                    },
+                    evidence_id=idgen.new_id("ev"),
+                    evidence_sha256=sha,
+                    elapsed_ms=2,
+                    attempt=1,
+                )
+            if url.endswith("/dashboard"):
+                body = (
+                    b"welcome_session_user"
+                    if req.principal == "session"
+                    else b"please_login_first"
+                )
+                sha = cas.put(body)
+                return ExecuteReceipt(
+                    intent_id=req.intent_id,
+                    outcome=Outcome.OK,
+                    status_code=200,
+                    response_headers_sanitized={"content-type": "text/plain"},
+                    evidence_id=idgen.new_id("ev"),
+                    evidence_sha256=sha,
+                    elapsed_ms=2,
+                    attempt=1,
+                )
+            if url.endswith("/outside"):
+                sha = cas.put(b"")
+                return ExecuteReceipt(
+                    intent_id=req.intent_id,
+                    outcome=Outcome.OK,
+                    status_code=302,
+                    redirect_location="https://evil.example/steal",
+                    response_headers_sanitized={"location": "https://evil.example/steal"},
+                    evidence_id=idgen.new_id("ev"),
+                    evidence_sha256=sha,
+                    elapsed_ms=1,
+                    attempt=1,
+                )
+            if "/item" in url:
+                self.item_calls += 1
+                if self.item_calls == 1:
+                    sha = cas.put(b"normal-item-body")
+                    return ExecuteReceipt(
+                        intent_id=req.intent_id,
+                        outcome=Outcome.OK,
+                        status_code=200,
+                        response_headers_sanitized={"content-type": "text/plain"},
+                        evidence_id=idgen.new_id("ev"),
+                        evidence_sha256=sha,
+                        elapsed_ms=2,
+                        attempt=1,
+                    )
+                sha = cas.put(b"forbidden-different-body")
+                return ExecuteReceipt(
+                    intent_id=req.intent_id,
+                    outcome=Outcome.OK,
+                    status_code=403,
+                    response_headers_sanitized={"content-type": "text/plain"},
+                    evidence_id=idgen.new_id("ev"),
+                    evidence_sha256=sha,
+                    elapsed_ms=2,
+                    attempt=1,
+                )
+            sha = cas.put(b"ok")
+            return ExecuteReceipt(
+                intent_id=req.intent_id,
+                outcome=Outcome.OK,
+                status_code=200,
+                response_headers_sanitized={"content-type": "text/plain"},
+                evidence_id=idgen.new_id("ev"),
+                evidence_sha256=sha,
+                elapsed_ms=1,
+                attempt=1,
+            )
+
+    class _ProbeSequenceProvider:
+        def __init__(self) -> None:
+            self.turn = 0
+            self.login_obs: dict[str, Any] = {}
+            self.outside_obs: dict[str, Any] = {}
+            self.item2_obs: dict[str, Any] = {}
+
+        def call(self, req: Any) -> LLMResponse:
+            self.turn += 1
+            if self.turn == 1:
+                tc = {
+                    "id": "r1",
+                    "type": "function",
+                    "function": {
+                        "name": "http_request",
+                        "arguments": json.dumps(
+                            {
+                                "method": "POST",
+                                "url": "/login",
+                                "body": {"kind": "form", "value": {"u": "a"}},
+                                "follow_redirects": True,
+                                "purpose": "登录并跟跳检查仪表盘",
+                            }
+                        ),
+                    },
+                }
+                return LLMResponse(content="", tool_calls=(tc,))
+            if self.turn == 2:
+                self.login_obs = json.loads(str(req.messages[-1]["content"]))
+                tc = {
+                    "id": "r2",
+                    "type": "function",
+                    "function": {
+                        "name": "http_request",
+                        "arguments": json.dumps(
+                            {
+                                "method": "GET",
+                                "url": "/outside",
+                                "follow_redirects": True,
+                                "purpose": "验证域外跳转拦截",
+                            }
+                        ),
+                    },
+                }
+                return LLMResponse(content="", tool_calls=(tc,))
+            if self.turn == 3:
+                self.outside_obs = json.loads(str(req.messages[-1]["content"]))
+                tc = {
+                    "id": "r3",
+                    "type": "function",
+                    "function": {
+                        "name": "http_request",
+                        "arguments": json.dumps(
+                            {
+                                "method": "GET",
+                                "url": "/item?id=1",
+                                "purpose": "记录端点基线",
+                            }
+                        ),
+                    },
+                }
+                return LLMResponse(content="", tool_calls=(tc,))
+            if self.turn == 4:
+                tc = {
+                    "id": "r4",
+                    "type": "function",
+                    "function": {
+                        "name": "http_request",
+                        "arguments": json.dumps(
+                            {
+                                "method": "GET",
+                                "url": "/item?id=2",
+                                "purpose": "对比基线差异",
+                            }
+                        ),
+                    },
+                }
+                return LLMResponse(content="", tool_calls=(tc,))
+            if self.turn == 5:
+                self.item2_obs = json.loads(str(req.messages[-1]["content"]))
+            return LLMResponse(
+                content="",
+                tool_calls=(
+                    {
+                        "id": "done",
+                        "type": "function",
+                        "function": {
+                            "name": "deliver_report",
+                            "arguments": json.dumps(
+                                {
+                                    "outcome": "NO_ISSUES_EXHAUSTED",
+                                    "summary": "跟跳与基线差分测试完成",
+                                }
+                            ),
+                        },
+                    },
+                ),
+            )
+
+    eg = _RedirectAndDiffEgress()
+    prov = _ProbeSequenceProvider()
+    rep = run_free_agent(
+        db,
+        cas_dir=cas_dir,
+        task_id=tid,
+        target_host="app.test",
+        scope=scope,
+        principals=p_cfg,
+        egress=eg,
+        provider_override=prov,
+        policy_profile="sandbox_full",
+        scheme="https",
+    )
+    assert rep["outcome"] == "NO_ISSUES_EXHAUSTED"
+
+    # 1. 同域 302 跟跳 + Cookie 自动带入下一跳
+    login_res = prov.login_obs["result"]
+    assert login_res["status"] == 200
+    assert login_res["request"]["method"] == "GET"
+    assert login_res["request"]["auth_profile"] == "session"
+    assert login_res["session_cookie_captured"] is True
+    assert login_res["redirect"]["followed"] is True
+    assert login_res["redirect"]["hops"] == 1
+    assert "welcome_session_user" in login_res["body"]["preview"]
+
+    # 2. 域外 Location 在逐跳重校 Scope 时中止，绝不向 evil.example 发包
+    outside_res = prov.outside_obs["result"]
+    assert outside_res["redirect"]["stopped_reason"] == "OUT_OF_SCOPE"
+    assert all("evil.example" not in str(r.url) for r in eg.reqs)
+
+    # 3. 同端点第二次请求给出相对于首跳的 diff_vs_baseline
+    item2_diff = prov.item2_obs["result"]["diff_vs_baseline"]
+    assert item2_diff["compared_to"] == "endpoint_first"
+    assert item2_diff["baseline_status"] == 200
+    assert item2_diff["status_changed"] is True
+    assert item2_diff["len_delta"] > 0
+    assert item2_diff["kind"] == "boolean_status"
+
+
+def test_free_agent_drain_hints_and_cancel_preserves_evidence(tmp_path: Path) -> None:
+    import pytest
+
+    from jinni.web.jobs import JobCancelledError
+
+    db, cas_dir, tid, scope, p_cfg = _init_free_task(tmp_path, host="hint.test")
+    cas = Cas(cas_dir)
+    idgen = UlidIdGen(SystemClock())
+
+    class _HintEgress:
+        def execute(self, req: ExecuteRequest) -> ExecuteReceipt:
+            sha = cas.put(b"hint-evidence-body")
+            return ExecuteReceipt(
+                intent_id=req.intent_id,
+                outcome=Outcome.OK,
+                status_code=200,
+                response_headers_sanitized={"content-type": "text/plain"},
+                evidence_id=idgen.new_id("ev"),
+                evidence_sha256=sha,
+                elapsed_ms=1,
+                attempt=1,
+            )
+
+    hints_queue = ["试试 /.git 路径"]
+    cancel_after_turn2 = {"flag": False}
+
+    class _HintAndCancelProvider:
+        def __init__(self) -> None:
+            self.turn = 0
+            self.saw_hint = False
+
+        def call(self, req: Any) -> LLMResponse:
+            self.turn += 1
+            joined = json.dumps(req.messages, ensure_ascii=False)
+            if "试试 /.git 路径" in joined:
+                self.saw_hint = True
+            if self.turn == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=(
+                        {
+                            "id": "h1",
+                            "type": "function",
+                            "function": {
+                                "name": "http_request",
+                                "arguments": json.dumps(
+                                    {"method": "GET", "url": "/index", "purpose": "初始探测"}
+                                ),
+                            },
+                        },
+                    ),
+                )
+            cancel_after_turn2["flag"] = True
+            raise JobCancelledError("user stopped")
+
+    def _drain() -> list[str]:
+        out = list(hints_queue)
+        hints_queue.clear()
+        return out
+
+    def _check_cancel() -> None:
+        if cancel_after_turn2["flag"]:
+            raise JobCancelledError("user stopped")
+
+    prov = _HintAndCancelProvider()
+    with pytest.raises(JobCancelledError):
+        run_free_agent(
+            db,
+            cas_dir=cas_dir,
+            task_id=tid,
+            target_host="hint.test",
+            scope=scope,
+            principals=p_cfg,
+            egress=_HintEgress(),
+            provider_override=prov,
+            policy_profile="sandbox_full",
+            scheme="https",
+            check_cancelled=_check_cancel,
+            drain_hints=_drain,
+        )
+
+    assert prov.saw_hint is True
+    rows = read_all(
+        db,
+        "SELECT payload FROM events WHERE task_id=? AND kind='FREE_AGENT_REPORT' "
+        "ORDER BY event_id DESC",
+        (tid,),
+    )
+    assert len(rows) == 1
+    rep = json.loads(str(rows[0]["payload"]))
+    assert rep["outcome"] == "BLOCKED_NEEDS_INPUT"
+    assert rep["outcome_source"] == "user_stopped"
+    assert rep["blocker"]["code"] == "USER_STOPPED"
+    assert rep["coverage"]["requests_used"] >= 1

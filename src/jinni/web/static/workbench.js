@@ -84,6 +84,7 @@ const LABELS = {
   FALSIFIED: "已证伪/排除误报", RETRACTED: "已证伪/排除误报",
   BUDGET_EXHAUSTED: "预算达到上限后安全停止", UNKNOWN: "结果不明，需人工核查",
   CREATED: "已创建", QUEUED: "排队中", RUNNING: "进行中", COMPLETED: "已完成",
+  DEGRADED: "已降级", BLOCKED: "已阻塞",
   FAILED: "执行失败", CANCELLED: "已取消", PAUSED: "已暂停",
   BOLA: "对象访问越权", BFLA: "功能权限越界", UNAUTH: "未登录访问",
   TASK: "任务预算", HYPOTHESIS: "单条疑点预算", WORKER_RUN: "单次执行预算",
@@ -94,6 +95,7 @@ const LABELS = {
   MISSION_TRIAGE_SUMMARY: "初步检查汇总", AUTONOMOUS_AGENT_SUMMARY: "自主分析汇总",
   AGENT_STEP: "分析记录", COVERAGE_NOTE: "检查范围更新", HUMAN_RESOLUTION: "人工裁决",
   TRIAL_JOB_SUMMARY: "托管试跑汇总", JOB_QUEUED: "作业排队", JOB_STARTED: "作业开始", JOB_SUBMITTED: "作业已提交", JOB_COMPLETED: "作业完成",
+  JOB_DEGRADED: "作业降级", JOB_BLOCKED: "作业阻塞", JOB_HINT: "实时提示",
   JOB_CANCELLED: "作业已取消", JOB_FAILED: "作业失败", CHAT_TURN: "对话记录",
   TASK_CREATED: "新建任务", FINDING_CREATED: "新增结论", ASSET_IMPORTED: "导入资产",
   observed: "已记录观察结果", lead: "发现线索", verified: "已验证", none: "暂无发现",
@@ -292,8 +294,12 @@ const latestJobs = new Map();
 
 function fallbackText(result) {
   const data = result?.summary ?? result;
-  if (!data?.fallback_reason && data?.audit_mode !== "offline_fallback") return "";
-  return "模型层异常降级，未完成取证 · " + (data.fallback_reason || "offline_fallback");
+  if (!data) return "";
+  const degraded = data.audit_mode === "offline_fallback" || data.used_fallback || data.degraded
+    || data.outcome === "DEGRADED_LLM" || data.outcome === "DEGRADED_EGRESS"
+    || data.outcome_source === "fallback" || data.outcome_source === "degraded";
+  if (!data.fallback_reason && !data.degraded_reason && !degraded) return "";
+  return "模型或网络异常降级，未完整完成取证 · " + (data.degraded_reason || data.fallback_reason || data.outcome || "offline_fallback");
 }
 
 function jobWarning(job) {
@@ -350,7 +356,46 @@ function reportText(value) {
   return typeof value === "object" && value ? JSON.stringify(value, null, 2) : String(value ?? "—");
 }
 
-function renderDeliveryReport(body, report) {
+function fullExchangeDetails(taskId, evidence) {
+  const details = el("details", null, "full-exchange");
+  const body = el("div", null, "full-exchange-body");
+  details.append(el("summary", "一发一屏 · 查看完整脱敏请求与响应"), body);
+  let loaded = false;
+  details.addEventListener("toggle", async () => {
+    if (!details.open || loaded) return;
+    loaded = true;
+    body.textContent = "正在从 CAS 账本读取完整脱敏响应…";
+    try {
+      const data = await api(
+        `/api/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(evidence.artifact_id)}`
+      );
+      body.replaceChildren();
+      const reqPane = el("section", null, "exchange-pane");
+      reqPane.append(
+        el("h5", "请求与元信息"),
+        el("pre", [
+          `方法与地址: ${evidence.method || "GET"} ${evidence.url || ""}`,
+          `状态码: ${evidence.status ?? "—"}`,
+          `证据编号: ${evidence.evidence_id || "—"}`,
+          `制品编号: ${data.artifact_id || evidence.artifact_id || "—"}`,
+          `响应大小: ${data.byte_size ?? 0} bytes${data.truncated ? "（显示前 200,000 字符）" : ""}`,
+        ].join("\n"))
+      );
+      const respPane = el("section", null, "exchange-pane");
+      respPane.append(
+        el("h5", "完整脱敏响应正文"),
+        el("pre", data.content || "（空响应体）")
+      );
+      body.append(reqPane, respPane);
+    } catch {
+      loaded = false;
+      body.textContent = "完整响应读取失败，请收起后重试。";
+    }
+  });
+  return details;
+}
+
+function renderDeliveryReport(body, report, taskId) {
   const info = delivery(report);
   body.replaceChildren();
   if (info) body.append(deliveryCard(info));
@@ -380,9 +425,33 @@ function renderDeliveryReport(body, report) {
       evidence.append(el("code", [e.status, e.method, e.url].join(" ")),
         el("small", [e.evidence_id, e.artifact_id, e.quote_verified === true ? "引文已核对" : "引文未核对"].filter(Boolean).join(" · ")),
         el("blockquote", e.quote || "无引文"));
+      if (taskId && e.artifact_id) evidence.append(fullExchangeDetails(taskId, e));
       item.append(evidence);
     }
     body.append(item);
+  }
+  if (report.next_actions?.length) {
+    body.append(el("h4", "下一步建议 · " + report.next_actions.length));
+    for (const step of report.next_actions) {
+      const box = el("div", null, "next-action-item");
+      const meta = el("div");
+      meta.append(
+        el("strong", step.action || "继续验证"),
+        step.reason ? el("small", step.reason) : el("small", step.actor || "下一步")
+      );
+      const replayBtn = el("button", "带入对话继续", "btn btn-sm");
+      replayBtn.type = "button";
+      replayBtn.addEventListener("click", () => {
+        const input = $("chat-input");
+        if (input) {
+          input.value = `请继续核查任务 ${taskId || ""}：${step.action || ""}${step.reason ? "（原因：" + step.reason + "）" : ""}`;
+          switchView("chat");
+          input.focus();
+        }
+      });
+      box.append(meta, replayBtn);
+      body.append(box);
+    }
   }
   if (report.coverage?.not_tested?.length) {
     body.append(el("h4", "未覆盖范围"), el("pre", reportText(report.coverage.not_tested)));
@@ -407,13 +476,81 @@ function deliveryDetails(taskId) {
     body.textContent = "正在读取交付单…";
     try {
       const { report } = await api("/api/tasks/" + encodeURIComponent(taskId) + "/free-report");
-      if (report) renderDeliveryReport(body, report);
+      if (report) renderDeliveryReport(body, report, taskId);
       else body.textContent = "此任务暂无全自主交付单。";
     } catch {
       body.textContent = "交付单读取失败，请收起后重试。";
     } finally {
       loading = false;
     }
+  });
+  return details;
+}
+
+function taskEventsDetails(taskId) {
+  const details = el("details", null, "delivery-details task-events-details");
+  const body = el("div");
+  body.setAttribute("aria-live", "polite");
+  details.append(el("summary", "事件流与诊断包"), body);
+  let loading = false;
+
+  async function loadEvents() {
+    if (loading) return;
+    loading = true;
+    body.textContent = "正在加载事件流…";
+    try {
+      const data = await api(`/api/tasks/${encodeURIComponent(taskId)}/events?limit=80`);
+      body.replaceChildren();
+      const tools = el("div", null, "event-stream-tools");
+      const refreshBtn = el("button", "刷新事件流", "btn btn-sm");
+      refreshBtn.type = "button";
+      refreshBtn.addEventListener("click", () => loadEvents());
+      const exportBtn = el("button", "导出脱敏诊断包 (.json)", "btn btn-sm");
+      exportBtn.type = "button";
+      exportBtn.addEventListener("click", () =>
+        action(
+          exportBtn,
+          () => api(`/api/tasks/${encodeURIComponent(taskId)}/diagnostic-bundle`),
+          (bundle) => {
+            saveReport(
+              {
+                content: JSON.stringify(bundle, null, 2),
+                filename: `jinni-diag-${taskId}.json`,
+              },
+              "json"
+            );
+          }
+        )
+      );
+      tools.append(refreshBtn, exportBtn, el("small", `最近 ${data.count || 0} 条事件`));
+      body.append(tools);
+      const events = data.events || [];
+      if (!events.length) {
+        body.append(el("small", "暂无任务事件记录。"));
+        return;
+      }
+      for (const ev of events) {
+        const item = el("div", null, "event-stream-item");
+        const head = el("div", null, "event-stream-head");
+        const tsText = ev.ts ? new Date(ev.ts).toLocaleString("zh-CN") : "—";
+        head.append(
+          el("strong", label(ev.kind, ev.kind)),
+          el("small", [ev.ref_id ? shortId(ev.ref_id) : "", tsText].filter(Boolean).join(" · "))
+        );
+        const raw = el("details");
+        raw.append(el("summary", "查看事件明细"), el("pre", reportText(ev.payload)));
+        item.append(head, raw);
+        body.append(item);
+      }
+    } catch {
+      body.textContent = "事件流加载失败，请收起后重试。";
+    } finally {
+      loading = false;
+    }
+  }
+
+  details.addEventListener("toggle", () => {
+    if (details.open) loadEvents();
   });
   return details;
 }
@@ -433,7 +570,7 @@ function collectTaskStats(overview, jobs) {
   }
   for (const event of overview.events) {
     if (!latestJobs.has(event.task_id) && ["MISSION_TRIAGE_SUMMARY", "AUTONOMOUS_AGENT_SUMMARY",
-      "FREE_AGENT_REPORT", "TRIAL_JOB_SUMMARY", "JOB_COMPLETED"].includes(event.kind)) {
+      "FREE_AGENT_REPORT", "TRIAL_JOB_SUMMARY", "JOB_COMPLETED", "JOB_DEGRADED", "JOB_BLOCKED"].includes(event.kind)) {
       latestJobs.set(event.task_id, { result: eventPayload(event.payload) });
     }
   }
@@ -454,7 +591,7 @@ function collectTaskStats(overview, jobs) {
     if (stats && stats.discovered === null && Number.isInteger(count) && count >= 0) stats.discovered = count;
   }
   for (const event of overview.events) {
-    if (["MISSION_TRIAGE_SUMMARY", "JOB_COMPLETED"].includes(event.kind)) {
+    if (["MISSION_TRIAGE_SUMMARY", "JOB_COMPLETED", "JOB_DEGRADED", "JOB_BLOCKED"].includes(event.kind)) {
       discovery(event.task_id, eventPayload(event.payload));
     }
   }
@@ -520,7 +657,7 @@ function renderOverview(data) {
     const created = new Date(task.created_at).toLocaleString("zh-CN");
     card.append(top, el("small", `创建于 ${created} · 状态说明：${reason}`));
     if (info) card.append(deliveryCard(info));
-    card.append(deliveryDetails(task.task_id));
+    card.append(deliveryDetails(task.task_id), taskEventsDetails(task.task_id));
     card.append(el("span", shortId(task.task_id), "mono-id"), taskReportSummary(task.task_id));
 
     const progress = el("div");
@@ -1447,6 +1584,7 @@ const STAGES = {
   webapi_chain: "正在分析接口并核对证据", trial_precheck: "正在检查试跑条件",
   trial_execute: "正在试跑", webapi_init: "正在整理接口与账号信息",
   done: "正在保存结果", completed: "作业已完成", cancelled: "作业已取消",
+  degraded: "已降级（未完整完成）", blocked: "已阻塞（待处理）",
   failed: "作业未完成，请核对任务就绪状态与本地服务日志",
 };
 
@@ -1488,6 +1626,8 @@ function smoothProgress(bar, from, to, output) {
   else requestAnimationFrame(frame);
 }
 
+const activeHintDrafts = new Map();
+
 function renderJobsPanel(jobs) {
   scheduleJobsAutoRefresh(jobs);
   for (const [taskId, block] of taskProgress) {
@@ -1525,13 +1665,13 @@ function renderJobsPanel(jobs) {
     msgNode.append(percent, " · ", msg);
     const row = el("div", null, "actions");
     if (job.status === "QUEUED" || job.status === "RUNNING") {
-      const cancelBtn = el("button", "取消作业", "btn btn-sm");
+      const cancelBtn = el("button", "停止并保留证据", "btn btn-sm");
       cancelBtn.type = "button";
       cancelBtn.addEventListener("click", () =>
         action(
           cancelBtn,
           () => api(`/api/jobs/${encodeURIComponent(job.job_id)}/cancel`, "POST", "{}"),
-          () => notice("已申请取消，请等待状态更新。")
+          () => notice("已停止运行，已采集证据将保留在账本中。")
         )
       );
       row.append(cancelBtn);
@@ -1552,6 +1692,33 @@ function renderJobsPanel(jobs) {
     card.append(top, bar);
     if (info) card.append(deliveryCard(info));
     else card.append(msgNode);
+    if (isActive(job)) {
+      const hintRow = el("div", null, "hint-row");
+      const hintInput = document.createElement("input");
+      hintInput.type = "text";
+      hintInput.className = "hint-input";
+      hintInput.maxLength = 500;
+      hintInput.placeholder = "中途追加提示（下一轮注入，例如：重点检查 /.git）";
+      hintInput.value = activeHintDrafts.get(job.job_id) || "";
+      hintInput.addEventListener("input", () => activeHintDrafts.set(job.job_id, hintInput.value));
+      const hintBtn = el("button", "发送提示", "btn btn-sm");
+      hintBtn.type = "button";
+      hintBtn.addEventListener("click", () => {
+        const txt = hintInput.value.trim();
+        if (!txt) return notice("请输入要追加的提示内容。");
+        action(
+          hintBtn,
+          () => api(`/api/jobs/${encodeURIComponent(job.job_id)}/hint`, "POST", JSON.stringify({ hint: txt })),
+          () => {
+            activeHintDrafts.delete(job.job_id);
+            hintInput.value = "";
+            notice("已注入实时提示，将在下一轮生效。");
+          }
+        );
+      });
+      hintRow.append(hintInput, hintBtn);
+      card.append(hintRow);
+    }
     card.append(row, details);
     panel.append(card);
   }

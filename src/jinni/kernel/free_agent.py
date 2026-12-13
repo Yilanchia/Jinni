@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 from jinni.common.clock import SystemClock
 from jinni.common.config import RuntimeConfig
@@ -41,6 +41,18 @@ from jinni.contracts.ledger import BudgetCharge, StepIntent, StepReceipt
 from jinni.contracts.llm import LLMRouterError, LLMTransientError
 from jinni.gateway.server import compute_http_request_digest
 from jinni.kernel.orchestrator import _load_body_from_cas, register_artifact
+from jinni.kernel.tool_arsenal import (
+    PROBE_PLACEHOLDER,
+    ArsenalError,
+    BlindBlocked,
+    BlindBudgetExhausted,
+    BlindExtractor,
+    OracleSpec,
+    lint_many,
+    merge_form_fields,
+    parse_forms,
+    render_probe,
+)
 from jinni.ledger import budget
 from jinni.ledger.budget import BudgetLevel
 from jinni.ledger.cas import Cas
@@ -181,6 +193,7 @@ class _RunContextState:
     baseline_equivalent_count: int = 0
     policy_denied_counts: dict[str, int] = field(default_factory=dict)
     session_gen: int = 0
+    endpoint_baselines: dict[str, _ExchangeRecord] = field(default_factory=dict)
     delivered_report: dict[str, Any] | None = None
 
 
@@ -256,6 +269,69 @@ def _build_body_shape(body: str, content_type: str) -> dict[str, Any]:
     }
 
 
+def _compute_diff_vs_baseline(
+    ex: _ExchangeRecord,
+    ep_base: _ExchangeRecord | None,
+    host_base: BatchProbeBaseline | None,
+) -> dict[str, Any]:
+    """计算当前响应相对于同端点首跳或主机软404基线的结构化差分。"""
+    if ep_base is not None:
+        status_changed = ex.status != ep_base.status
+        len_delta = ex.byte_size - ep_base.byte_size
+        body_changed = bool(
+            (ex.fingerprint and ep_base.fingerprint and ex.fingerprint.fp != ep_base.fingerprint.fp)
+            or (ex.sha256 and ep_base.sha256 and ex.sha256 != ep_base.sha256)
+        )
+        elapsed_delta_ms = ex.timing_ms - ep_base.timing_ms
+        if status_changed:
+            kind = "boolean_status"
+        elif body_changed:
+            kind = "boolean_body"
+        elif len_delta != 0:
+            kind = "boolean_length"
+        elif abs(elapsed_delta_ms) >= 1500:
+            kind = "time_delta"
+        else:
+            kind = "none"
+        return {
+            "compared_to": "endpoint_first",
+            "baseline_status": ep_base.status,
+            "status_changed": status_changed,
+            "len_delta": len_delta,
+            "body_changed": body_changed,
+            "elapsed_delta_ms": elapsed_delta_ms,
+            "kind": kind,
+        }
+
+    if host_base is not None:
+        status_changed = ex.status != host_base.status
+        body_changed = not ex.is_baseline
+        kind = (
+            "boolean_status"
+            if status_changed
+            else ("boolean_body" if body_changed else "none")
+        )
+        return {
+            "compared_to": "host_baseline",
+            "baseline_status": host_base.status,
+            "status_changed": status_changed,
+            "len_delta": 0,
+            "body_changed": body_changed,
+            "elapsed_delta_ms": 0,
+            "kind": kind,
+        }
+
+    return {
+        "compared_to": "none",
+        "baseline_status": None,
+        "status_changed": False,
+        "len_delta": 0,
+        "body_changed": False,
+        "elapsed_delta_ms": 0,
+        "kind": "none",
+    }
+
+
 def _format_sanitized_curl(ex: _ExchangeRecord) -> str:
     cmd = f"curl -sS -i -X {ex.method} '{ex.url}'"
     if ex.auth_profile and ex.auth_profile != "anon":
@@ -284,6 +360,10 @@ class FreeAgentToolbox:
         self._check_cancelled = check_cancelled
         self._clock = SystemClock()
         self._idgen = UlidIdGen(self._clock)
+        # blind_extract 的断点续抽状态：expression -> {start_pos, known_length}
+        self._blind_resume: dict[str, dict[str, int]] = {}
+        # 已抽到的片段：expression -> 已拼好的字符串
+        self._blind_chunks: dict[str, str] = {}
 
     def _scan(self, value: Any) -> None:
         if isinstance(value, str):
@@ -437,7 +517,9 @@ class FreeAgentToolbox:
                     "function": {
                         "name": "http_request",
                         "description": (
-                            "在授权目标域名内发起 HTTP 请求，默认不跟随 301/302 重定向。"
+                            "在授权目标域名内发起 HTTP 请求，默认不跟随重定向；"
+                            "设 follow_redirects=true 时逐跳重校 Scope（最多 5 跳），"
+                            "观测结果包含结构化 diff_vs_baseline 基线差分。"
                         ),
                         "parameters": {
                             "type": "object",
@@ -485,6 +567,119 @@ class FreeAgentToolbox:
                     },
                 }
             )
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "blind_extract",
+                        "description": (
+                            "布尔/时间盲注抽取器：给定注入点模板与 oracle 判据，"
+                            "自动用二分法抽出 SQL 表达式的值（如 database()、"
+                            "(select password from users limit 1)），每字符最多 7 次请求。"
+                            "使用前先用 1=1 / 1=2 标定 oracle 能否区分真假。"
+                            "预算不足时返回 resume 字段，按其中的 start_pos/known_length 续抽。"
+                        ),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "method": {"type": "string", "enum": list(prof.allowed_methods)},
+                                "url": {"type": "string"},
+                                "auth_profile": {"type": ["string", "null"]},
+                                "inject": {
+                                    "type": "object",
+                                    "properties": {
+                                        "location": {
+                                            "type": "string",
+                                            "enum": ["query", "form", "header", "raw_body"],
+                                        },
+                                        "field": {"type": "string"},
+                                        "template": {
+                                            "type": "string",
+                                            "description": (
+                                                "含 {{probe}} 占位符的载荷模板，"
+                                                "如 admin'/**/and/**/({{probe}})#"
+                                            ),
+                                        },
+                                        "fixed_fields": {"type": "object"},
+                                        "headers": {"type": "object"},
+                                        "space_token": {"type": "string"},
+                                        "raw_body_template": {"type": "string"},
+                                    },
+                                    "required": ["location", "template"],
+                                },
+                                "oracle": {
+                                    "type": "object",
+                                    "properties": {
+                                        "kind": {
+                                            "type": "string",
+                                            "enum": [
+                                                "boolean_status",
+                                                "boolean_body",
+                                                "time_delta",
+                                            ],
+                                        },
+                                        "true_status": {
+                                            "type": "array",
+                                            "items": {"type": "integer"},
+                                        },
+                                        "true_body_regex": {"type": ["string", "null"]},
+                                        "time_threshold_ms": {"type": "integer"},
+                                    },
+                                },
+                                "queries": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": {"type": "string"},
+                                            "expr": {"type": "string"},
+                                            "max_len": {"type": "integer"},
+                                            "start_pos": {"type": "integer"},
+                                            "known_length": {"type": "integer"},
+                                        },
+                                        "required": ["expr"],
+                                    },
+                                },
+                                "charset": {
+                                    "type": "object",
+                                    "properties": {
+                                        "min": {"type": "integer"},
+                                        "max": {"type": "integer"},
+                                    },
+                                },
+                                "max_requests": {"type": "integer"},
+                            },
+                            "required": ["method", "url", "inject", "oracle", "queries"],
+                        },
+                    },
+                }
+            )
+            if "POST" in prof.allowed_methods and prof.allow_request_body:
+                tools.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "submit_form",
+                            "description": (
+                                "抓取页面 → 解析 form 的 action/method/字段（含隐藏字段）→ "
+                                "按给定字段覆盖后提交，自动携带会话 Cookie 且可跟随跳转。"
+                                "登录、注册、搜索类表单直接用它，不要手写 http_request。"
+                            ),
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "url": {"type": "string"},
+                                    "form_index": {"type": "integer"},
+                                    "fields": {"type": "object"},
+                                    "auth_profile": {"type": ["string", "null"]},
+                                    "follow_redirects": {"type": "boolean"},
+                                    "purpose": {"type": "string"},
+                                },
+                                "required": ["url", "purpose"],
+                            },
+                        },
+                    }
+                )
 
         tools.extend(
             [
@@ -545,6 +740,38 @@ class FreeAgentToolbox:
                                 "args": {"type": "object"},
                             },
                             "required": ["op"],
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "payload_lint",
+                        "description": (
+                            "在发包前本地校验载荷是否满足题面约束（长度上限/下限、禁止正则、"
+                            "必需正则、允许字符集），逐字符报告违规位置；批量候选会直接给出可用清单。"
+                            "遇到『长度≤84』『黑名单禁用字母数字』这类约束时先过一遍，再发请求。"
+                        ),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "candidates": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "literal": {"type": "string"},
+                                "constraints": {
+                                    "type": "object",
+                                    "properties": {
+                                        "max_length": {"type": "integer"},
+                                        "min_length": {"type": "integer"},
+                                        "forbidden_regex": {"type": "string"},
+                                        "required_regex": {"type": "string"},
+                                        "allowed_chars_regex": {"type": "string"},
+                                    },
+                                },
+                                "limit": {"type": "integer"},
+                            },
                         },
                     },
                 },
@@ -986,7 +1213,8 @@ class FreeAgentToolbox:
                 False,
             )
 
-        raw_hdrs = args.get("headers") if isinstance(args.get("headers"), dict) else {}
+        raw_hdrs_val = args.get("headers")
+        raw_hdrs: dict[str, Any] = raw_hdrs_val if isinstance(raw_hdrs_val, dict) else {}
         for h_name in raw_hdrs:
             if str(h_name).strip().lower() in FORBIDDEN_REQUEST_HEADERS:
                 return (
@@ -1040,6 +1268,9 @@ class FreeAgentToolbox:
                 ),
                 False,
             )
+
+        ep_key = f"{method} {path.split('?', 1)[0]}"
+        ep_base = self._state.endpoint_baselines.get(ep_key)
 
         try:
             ex, dup_id = self._send_http_via_egress(
@@ -1105,55 +1336,147 @@ class FreeAgentToolbox:
                 False,
             )
 
+        if ep_base is None and ex.outcome in (Outcome.OK.value, Outcome.UPSTREAM_ERROR.value):
+            self._state.endpoint_baselines[ep_key] = ex
+
+        follow_redirects = bool(args.get("follow_redirects", False))
+        redirect_chain: list[dict[str, Any]] = []
+        redirect_stopped_reason: str | None = None
+        cur_ex = ex
+        cur_method = method
+        cur_url = url
+        cur_body_b64 = body_b64
+        cur_principal = principal
+        any_session_captured = ex.session_cookie_captured
+
+        if follow_redirects:
+            max_hops = 5
+            for _ in range(max_hops):
+                if cur_ex.status not in (301, 302, 303, 307, 308) or not cur_ex.location:
+                    break
+                redirect_chain.append(
+                    {
+                        "hop": len(redirect_chain) + 1,
+                        "method": cur_method,
+                        "url": cur_url,
+                        "status": cur_ex.status,
+                        "location": cur_ex.location,
+                        "evidence_id": cur_ex.evidence_id,
+                    }
+                )
+                if self._state.requests_used >= self._state.policy.profile.max_requests:
+                    redirect_stopped_reason = "BUDGET_EXHAUSTED"
+                    break
+                next_raw = urljoin(cur_url, str(cur_ex.location))
+                try:
+                    next_url, next_path = self._normalize_target_url(next_raw, None)
+                except (PermissionError, ValueError):
+                    redirect_stopped_reason = "OUT_OF_SCOPE"
+                    break
+
+                if cur_ex.status in (301, 302, 303):
+                    next_method = "GET"
+                    next_body_b64 = None
+                else:
+                    next_method = cur_method
+                    next_body_b64 = cur_body_b64
+                next_principal = (
+                    "session"
+                    if (any_session_captured and cur_principal == "anon")
+                    else cur_principal
+                )
+
+                try:
+                    next_ex, next_dup_id = self._send_http_via_egress(
+                        method=next_method,
+                        url=next_url,
+                        path=next_path,
+                        auth_profile=next_principal,
+                        headers={},
+                        body_b64=next_body_b64,
+                    )
+                except RuntimeError:
+                    redirect_stopped_reason = "BUDGET_EXHAUSTED"
+                    break
+
+                if next_ex.block_reason or next_ex.outcome == Outcome.TRANSPORT_ERROR.value:
+                    redirect_stopped_reason = next_ex.block_reason or "TRANSPORT_ERROR"
+                    break
+
+                cur_ex = next_ex
+                cur_method = next_method
+                cur_url = next_url
+                cur_body_b64 = next_body_b64
+                cur_principal = next_principal
+                any_session_captured = any_session_captured or next_ex.session_cookie_captured
+                if not redirect_chain or next_dup_id is None:
+                    dup_id = next_dup_id
+            else:
+                if cur_ex.status in (301, 302, 303, 307, 308) and cur_ex.location:
+                    redirect_stopped_reason = "MAX_HOPS_REACHED"
+
         warnings: list[str] = []
-        if ex.is_baseline:
+        if cur_ex.is_baseline:
             warnings.append("baseline_equivalent")
+        if redirect_stopped_reason:
+            warnings.append(f"redirect_stopped:{redirect_stopped_reason}")
         novelty = f"duplicate_of:{dup_id}" if dup_id else "new"
         has_new_signal = False
-        if ex.fingerprint and ex.fingerprint.fp and dup_id is None:
-            fp_key = f"{ex.status}:{ex.location or ''}:{ex.fingerprint.fp}"
+        if cur_ex.fingerprint and cur_ex.fingerprint.fp and dup_id is None:
+            fp_key = f"{cur_ex.status}:{cur_ex.location or ''}:{cur_ex.fingerprint.fp}"
             if fp_key not in self._state.seen_fps:
                 self._state.seen_fps.add(fp_key)
-                has_new_signal = not ex.is_baseline
-            elif ex.is_baseline:
+                has_new_signal = not cur_ex.is_baseline
+            elif cur_ex.is_baseline:
                 novelty = "baseline_equivalent"
-        if ex.session_cookie_captured:
+        if any_session_captured:
+            has_new_signal = True
+
+        diff_vs_baseline = _compute_diff_vs_baseline(cur_ex, ep_base, self._state.baseline)
+        if diff_vs_baseline.get("kind") != "none":
             has_new_signal = True
 
         res = {
             "request": {
-                "method": ex.method,
-                "url_normalized": ex.url,
-                "auth_profile": ex.auth_profile,
+                "method": cur_ex.method,
+                "url_normalized": cur_ex.url,
+                "auth_profile": cur_ex.auth_profile,
             },
-            "status": ex.status,
-            "session_cookie_captured": ex.session_cookie_captured,
+            "status": cur_ex.status,
+            "session_cookie_captured": any_session_captured,
             "redirect": {
-                "location": ex.location,
+                "location": cur_ex.location,
                 "redirect_to_dir": bool(
-                    ex.status in (301, 302, 303, 307, 308)
-                    and ex.location
-                    and str(ex.location).split("?", 1)[0].endswith(ex.path.rstrip("/") + "/")
+                    cur_ex.status in (301, 302, 303, 307, 308)
+                    and cur_ex.location
+                    and str(cur_ex.location)
+                    .split("?", 1)[0]
+                    .endswith(cur_ex.path.rstrip("/") + "/")
                 ),
+                "followed": bool(redirect_chain),
+                "hops": len(redirect_chain),
+                "chain": redirect_chain,
+                "stopped_reason": redirect_stopped_reason,
             },
+            "diff_vs_baseline": diff_vs_baseline,
             "body": {
-                "artifact_id": ex.artifact_id,
-                "size": ex.byte_size,
-                "preview": ex.body_preview,
-                "truncated": ex.byte_size > len(ex.body_preview.encode("utf-8")),
-                "shape": _build_body_shape(ex.body_preview, ""),
+                "artifact_id": cur_ex.artifact_id,
+                "size": cur_ex.byte_size,
+                "preview": cur_ex.body_preview,
+                "truncated": cur_ex.byte_size > len(cur_ex.body_preview.encode("utf-8")),
+                "shape": _build_body_shape(cur_ex.body_preview, ""),
             },
             "fingerprint": (
                 {
-                    "fp": ex.fingerprint.fp,
-                    "len_bucket": ex.fingerprint.len_bucket,
-                    "struct_hash": ex.fingerprint.struct_hash,
-                    "baseline_match": "soft404" if ex.is_baseline else "none",
+                    "fp": cur_ex.fingerprint.fp,
+                    "len_bucket": cur_ex.fingerprint.len_bucket,
+                    "struct_hash": cur_ex.fingerprint.struct_hash,
+                    "baseline_match": "soft404" if cur_ex.is_baseline else "none",
                 }
-                if ex.fingerprint
+                if cur_ex.fingerprint
                 else None
             ),
-            "timing_ms": ex.timing_ms,
+            "timing_ms": cur_ex.timing_ms,
         }
         self._scan(res)
         return (
@@ -1161,7 +1484,7 @@ class FreeAgentToolbox:
                 call_id=call_id,
                 turn=turn,
                 ok=dup_id is None,
-                evidence_id=ex.evidence_id,
+                evidence_id=cur_ex.evidence_id,
                 result=res,
                 warnings=warnings,
                 error=(
@@ -1498,7 +1821,7 @@ class FreeAgentToolbox:
             ex = self._state.exchanges.get(eid)
             exists_ok = ex is not None and ex.is_http_exchange
             checks.append({"check": "evidence_exists", "evidence_id": eid, "ok": exists_ok})
-            if not exists_ok:
+            if ex is None or not ex.is_http_exchange:
                 all_ok = False
                 verified_ev.append(
                     {"evidence_id": eid, "quote": quote_raw, "quote_verified": False}
@@ -1816,6 +2139,543 @@ class FreeAgentToolbox:
         self._scan(report)
         return report
 
+    # ------------------------------------------------------------------ #
+    # 武器库：submit_form / blind_extract / payload_lint
+    # ------------------------------------------------------------------ #
+    _INJECT_LOCATIONS: tuple[str, ...] = ("query", "form", "header", "raw_body")
+    _SECRET_FIELD_HINTS: tuple[str, ...] = (
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "token",
+        "secret",
+    )
+
+    def _mask_fields(self, fields: dict[str, str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for key, value in fields.items():
+            if any(hint in key.lower() for hint in self._SECRET_FIELD_HINTS):
+                out[key] = "***"
+            else:
+                out[key] = value
+        return out
+
+    def _exec_submit_form(
+        self, *, call_id: str, turn: int, args: dict[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        if self._egress is None:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="TARGET_UNREACHABLE",
+                    message="未配置可用网络出口 egress",
+                ),
+                False,
+            )
+        raw_url = str(args.get("url") or "").strip()
+        if not raw_url:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="INVALID_ARGS",
+                    message="url 必填",
+                ),
+                False,
+            )
+        try:
+            principal = self._resolve_principal(args.get("auth_profile"))
+            page_url, page_path = self._normalize_target_url(raw_url, None)
+        except PermissionError as exc:
+            return (
+                self._error_envelope(
+                    call_id=call_id, turn=turn, code="OUT_OF_SCOPE", message=str(exc)
+                ),
+                False,
+            )
+        except ValueError as exc:
+            return (
+                self._error_envelope(
+                    call_id=call_id, turn=turn, code="INVALID_ARGS", message=str(exc)
+                ),
+                False,
+            )
+
+        if self._state.requests_used >= self._state.policy.profile.max_requests:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="BUDGET_EXHAUSTED",
+                    message="请求预算已耗尽",
+                    hint="请基于已有证据调用 deliver_report 交付",
+                ),
+                False,
+            )
+
+        try:
+            page_ex, _page_dup = self._send_http_via_egress(
+                method="GET",
+                url=page_url,
+                path=page_path,
+                auth_profile=principal,
+                headers={},
+                body_b64=None,
+            )
+        except RuntimeError:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="BUDGET_EXHAUSTED",
+                    message="任务账本预算已耗尽",
+                ),
+                False,
+            )
+        if page_ex.block_reason:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="POLICY_DENIED",
+                    message=f"抓取表单页被网关拦截 ({page_ex.block_reason})",
+                    evidence_id=page_ex.evidence_id,
+                ),
+                False,
+            )
+        if page_ex.outcome == Outcome.TRANSPORT_ERROR.value:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="UPSTREAM_ERROR",
+                    message=f"抓取表单页传输异常: {page_ex.error_class or 'TransportError'}",
+                    retryable=True,
+                    evidence_id=page_ex.evidence_id,
+                ),
+                False,
+            )
+
+        html = ""
+        if page_ex.artifact_id:
+            with contextlib.suppress(Exception):
+                html = self._load_artifact_text_by_ref(page_ex.artifact_id)
+        try:
+            forms = parse_forms(html, limit=int(args.get("form_limit") or 5))
+        except ArsenalError as exc:
+            return (
+                self._error_envelope(
+                    call_id=call_id, turn=turn, code="INVALID_ARGS", message=str(exc)
+                ),
+                False,
+            )
+        if not forms:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="INVALID_ARGS",
+                    message="页面中没有解析到 <form>",
+                    hint="若表单由 JS 渲染或需要特定头，请改用 http_request 手工构造",
+                    evidence_id=page_ex.evidence_id,
+                ),
+                False,
+            )
+        idx = int(args.get("form_index") or 0)
+        if idx < 0 or idx >= len(forms):
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="INVALID_ARGS",
+                    message=f"form_index {idx} 超出范围（共 {len(forms)} 个表单）",
+                    hint="form_index 从 0 开始",
+                ),
+                False,
+            )
+        form = forms[idx]
+        overrides_val = args.get("fields")
+        overrides: dict[str, Any] = overrides_val if isinstance(overrides_val, dict) else {}
+        try:
+            merged = merge_form_fields(form, overrides)
+        except ArsenalError as exc:
+            return (
+                self._error_envelope(
+                    call_id=call_id, turn=turn, code="INVALID_ARGS", message=str(exc)
+                ),
+                False,
+            )
+
+        action = urljoin(page_url, form.action or page_url)
+        method = (form.method or "post").upper()
+        submit_args: dict[str, Any] = {
+            "method": method,
+            "url": action,
+            "auth_profile": principal,
+            "purpose": str(args.get("purpose") or "submit parsed form")[:120],
+            "follow_redirects": bool(args.get("follow_redirects", True)),
+        }
+        if method in ("GET", "HEAD", "OPTIONS"):
+            submit_args["query"] = merged
+        else:
+            submit_args["body"] = {"kind": "form", "value": merged}
+
+        env, signal = self._exec_http_request(call_id=call_id, turn=turn, args=submit_args)
+        result = env.get("result")
+        if isinstance(result, dict):
+            result["form"] = {
+                "source_evidence_id": page_ex.evidence_id,
+                "forms_found": len(forms),
+                "form_index": idx,
+                "action": action,
+                "method": method,
+                "fields": [f.to_dict() for f in form.fields],
+                "submitted_fields": self._mask_fields(merged),
+            }
+            self._scan(result)
+        return env, signal
+
+    def _exec_blind_extract(
+        self, *, call_id: str, turn: int, args: dict[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        if self._egress is None:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="TARGET_UNREACHABLE",
+                    message="未配置可用网络出口 egress",
+                ),
+                False,
+            )
+        inject = args.get("inject") if isinstance(args.get("inject"), dict) else {}
+        if not inject:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="INVALID_ARGS",
+                    message="inject 必填（location/template）",
+                ),
+                False,
+            )
+        location = str(inject.get("location") or "query").strip().lower()
+        template = str(inject.get("template") or "")
+        field = str(inject.get("field") or "")
+        raw_url = str(args.get("url") or "").strip()
+        try:
+            if location not in self._INJECT_LOCATIONS:
+                raise ArsenalError(f"inject.location 必须是 {self._INJECT_LOCATIONS} 之一")
+            if not raw_url:
+                raise ArsenalError("url 必填")
+            if PROBE_PLACEHOLDER not in template:
+                raise ArsenalError(f"inject.template 必须包含占位符 {PROBE_PLACEHOLDER}")
+            if location in ("query", "form", "header") and not field:
+                raise ArsenalError(f"inject.location={location} 时必须提供 inject.field")
+            oracle = OracleSpec.from_args(args.get("oracle"))
+            queries = args.get("queries")
+            if not isinstance(queries, list) or not queries:
+                raise ArsenalError("queries 必须是非空数组")
+        except ArsenalError as exc:
+            return (
+                self._error_envelope(
+                    call_id=call_id, turn=turn, code="INVALID_ARGS", message=str(exc)
+                ),
+                False,
+            )
+
+        method = str(args.get("method") or "GET").strip().upper()
+        has_body = location in ("form", "raw_body")
+        dec = self._state.policy.decide_http(method, has_body=has_body)
+        if not dec.allowed:
+            self._state.policy_denied_counts["blind_extract"] = (
+                self._state.policy_denied_counts.get("blind_extract", 0) + 1
+            )
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code=dec.code,
+                    message=dec.message,
+                    hint=dec.hint,
+                ),
+                False,
+            )
+
+        try:
+            principal = self._resolve_principal(args.get("auth_profile"))
+            self._normalize_target_url(raw_url, None)
+            extra_hdrs_val = inject.get("headers")
+            extra_headers: dict[str, Any] = (
+                extra_hdrs_val if isinstance(extra_hdrs_val, dict) else {}
+            )
+            for h_name in extra_headers:
+                if str(h_name).strip().lower() in FORBIDDEN_REQUEST_HEADERS:
+                    raise ArsenalError(f"禁止在 inject.headers 中传递敏感头: {h_name!r}")
+            safe_headers = sanitize_custom_headers(
+                {str(k): str(v) for k, v in extra_headers.items()}
+            )
+        except PermissionError as exc:
+            return (
+                self._error_envelope(
+                    call_id=call_id, turn=turn, code="OUT_OF_SCOPE", message=str(exc)
+                ),
+                False,
+            )
+        except (ArsenalError, ValueError) as exc:
+            return (
+                self._error_envelope(
+                    call_id=call_id, turn=turn, code="INVALID_ARGS", message=str(exc)
+                ),
+                False,
+            )
+
+        remaining = self._state.policy.profile.max_requests - self._state.requests_used
+        if remaining <= 0:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="BUDGET_EXHAUSTED",
+                    message="请求预算已耗尽",
+                    hint="请基于已有证据调用 deliver_report 交付",
+                ),
+                False,
+            )
+        requested_budget = int(args.get("max_requests") or remaining)
+        max_requests = max(1, min(requested_budget, remaining))
+
+        fixed_val = inject.get("fixed_fields")
+        fixed: dict[str, Any] = fixed_val if isinstance(fixed_val, dict) else {}
+        fixed_fields = {str(k): str(v) for k, v in fixed.items()}
+        raw_body_template = str(inject.get("raw_body_template") or "")
+        raw_space_token = inject.get("space_token")
+        space_token = "/**/" if raw_space_token is None else str(raw_space_token)
+        charset_val = args.get("charset")
+        charset_raw: dict[str, Any] = charset_val if isinstance(charset_val, dict) else {}
+        try:
+            charset = (
+                int(charset_raw.get("min", 32)),
+                int(charset_raw.get("max", 126)),
+            )
+        except (TypeError, ValueError):
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="INVALID_ARGS",
+                    message="charset.min / charset.max 必须是整数",
+                ),
+                False,
+            )
+
+        nonce = 0
+
+        def ask(probe_expression: str) -> bool:
+            nonlocal nonce
+            if self._check_cancelled is not None:
+                self._check_cancelled()
+            headers = dict(safe_headers)
+            query: dict[str, str] | None = None
+            body_b64: str | None = None
+            rendered = render_probe(template, probe_expression)
+            if location == "header":
+                headers[field] = rendered
+            elif location == "query":
+                query = {**fixed_fields, field: rendered}
+            elif location == "form":
+                body_b64, cts = self._encode_body(
+                    {"kind": "form", "value": {**fixed_fields, field: rendered}}
+                )
+                for hk, hv in cts.items():
+                    headers.setdefault(hk, hv)
+            else:
+                raw_text = (
+                    raw_body_template.replace(PROBE_PLACEHOLDER, rendered, 1)
+                    if PROBE_PLACEHOLDER in raw_body_template
+                    else rendered
+                )
+                body_b64, cts = self._encode_body({"kind": "raw", "value": raw_text})
+                for hk, hv in cts.items():
+                    headers.setdefault(hk, hv)
+            if oracle.kind == "time_delta":
+                nonce += 1
+                query = {**(query or {}), "__jn": str(nonce)}
+            url, path = self._normalize_target_url(raw_url, query)
+            try:
+                ex, _dup = self._send_http_via_egress(
+                    method=method,
+                    url=url,
+                    path=path,
+                    auth_profile=principal,
+                    headers=headers,
+                    body_b64=body_b64,
+                )
+            except RuntimeError as exc:
+                raise BlindBudgetExhausted("task budget exhausted") from exc
+            if ex.block_reason:
+                raise BlindBlocked(str(ex.block_reason))
+            if ex.outcome == Outcome.TRANSPORT_ERROR.value:
+                raise BlindBlocked(f"TRANSPORT_ERROR:{ex.error_class or ''}")
+            return oracle.matches(
+                status=ex.status, body_text=ex.body_preview, elapsed_ms=ex.timing_ms
+            )
+
+        extractor = BlindExtractor(
+            ask,
+            charset=charset,
+            max_requests=max_requests,
+            space_token=space_token or None,
+        )
+        results: list[dict[str, Any]] = []
+        blocked: str | None = None
+        try:
+            for item in queries[:20]:
+                if not isinstance(item, dict):
+                    raise ArsenalError("queries 元素必须是对象")
+                expr = str(item.get("expr") or "").strip()
+                if not expr:
+                    raise ArsenalError("queries[].expr 不能为空")
+                raw_start = item.get("start_pos")
+                raw_known = item.get("known_length")
+                # 模型常常忘记传 resume 参数：这里自动接着上次的位置抽
+                if raw_start is None and expr in self._blind_resume:
+                    pending = self._blind_resume[expr]
+                    raw_start = pending["start_pos"]
+                    raw_known = pending["known_length"]
+                chunk = extractor.extract(
+                    expr,
+                    label=str(item.get("label") or expr),
+                    max_len=int(item.get("max_len") or 64),
+                    start_pos=int(raw_start or 1),
+                    known_length=(int(raw_known) if raw_known is not None else None),
+                )
+                if chunk.get("offset") == 1:
+                    self._blind_chunks[expr] = str(chunk.get("value") or "")
+                else:
+                    self._blind_chunks[expr] = (
+                        self._blind_chunks.get(expr, "") + str(chunk.get("value") or "")
+                    )
+                chunk["accumulated"] = self._blind_chunks.get(expr, "")
+                if chunk.get("next_offset"):
+                    self._blind_resume[expr] = {
+                        "start_pos": int(chunk["next_offset"]),
+                        "known_length": int(chunk["length"]),
+                    }
+                else:
+                    self._blind_resume.pop(expr, None)
+                results.append(chunk)
+        except BlindBlocked as exc:
+            blocked = str(exc)
+        except ArsenalError as exc:
+            return (
+                self._error_envelope(
+                    call_id=call_id, turn=turn, code="INVALID_ARGS", message=str(exc)
+                ),
+                False,
+            )
+
+        res: dict[str, Any] = {
+            "oracle": oracle.to_dict(),
+            "inject": {
+                "location": location,
+                "field": field,
+                "template": template,
+                "space_token": space_token,
+            },
+            "results": results,
+            "requests_used": extractor.requests_used,
+            "max_requests": max_requests,
+            "complete": blocked is None and all(bool(r.get("complete")) for r in results),
+        }
+        if blocked:
+            res["stopped_reason"] = blocked
+        res["resume"] = [
+            {
+                "label": r.get("label"),
+                "expr": r.get("expression"),
+                "start_pos": r.get("next_offset"),
+                "known_length": r.get("length"),
+            }
+            for r in results
+            if r.get("next_offset")
+        ]
+        self._scan(res)
+        # 盲注每次探测的指纹天然相同，不能按"新指纹"算信号；
+        # 只要本轮真的抽出了字符，就算有效进展，避免停滞看门狗误杀。
+        has_signal = any(str(r.get("value") or "") for r in results)
+
+        if blocked and "WRITE_NOT_APPROVED" in blocked:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="APPROVAL_REQUIRED",
+                    message=f"{method} 写操作未获网关写审批放行 ({blocked})",
+                    hint="请调用 deliver_report(outcome='BLOCKED_NEEDS_INPUT') 申请人工审批",
+                ),
+                False,
+            )
+        warnings = [f"stopped:{blocked}"] if blocked else []
+        env = self._envelope(
+            call_id=call_id,
+            turn=turn,
+            ok=bool(results),
+            result=res,
+            warnings=warnings,
+            error=(
+                {
+                    "code": "BLIND_PARTIAL",
+                    "message": f"抽取中断: {blocked}",
+                    "retryable": False,
+                    "hint": "已返回部分结果；可缩小 max_requests 或改用更轻的 queries 续跑",
+                }
+                if blocked
+                else None
+            ),
+            novelty="new" if has_signal else "none",
+        )
+        return env, has_signal
+
+    def _exec_payload_lint(
+        self, *, call_id: str, turn: int, args: dict[str, Any]
+    ) -> tuple[dict[str, Any], bool]:
+        candidates = args.get("candidates")
+        literal = args.get("literal")
+        if literal is not None:
+            candidates = [str(literal)]
+        if not isinstance(candidates, list) or not candidates:
+            return (
+                self._error_envelope(
+                    call_id=call_id,
+                    turn=turn,
+                    code="INVALID_ARGS",
+                    message="candidates（字符串数组）或 literal（单个字符串）必填",
+                ),
+                False,
+            )
+        constraints = args.get("constraints") if isinstance(args.get("constraints"), dict) else {}
+        try:
+            res = lint_many(
+                [str(item) for item in candidates],
+                constraints,
+                limit=int(args.get("limit") or 50),
+            )
+        except ArsenalError as exc:
+            return (
+                self._error_envelope(
+                    call_id=call_id, turn=turn, code="INVALID_ARGS", message=str(exc)
+                ),
+                False,
+            )
+        self._scan(res)
+        env = self._envelope(
+            call_id=call_id, turn=turn, ok=True, result=res, novelty="local"
+        )
+        return env, False
+
     def dispatch(self, *, call: _ToolCallSpec, turn: int) -> tuple[dict[str, Any], bool]:
         if call.parse_error:
             return (
@@ -1833,6 +2693,12 @@ class FreeAgentToolbox:
             return self._exec_http_request(call_id=call.call_id, turn=turn, args=args)
         if call.name == "batch_probe":
             return self._exec_batch_probe(call_id=call.call_id, turn=turn, args=args)
+        if call.name == "blind_extract":
+            return self._exec_blind_extract(call_id=call.call_id, turn=turn, args=args)
+        if call.name == "submit_form":
+            return self._exec_submit_form(call_id=call.call_id, turn=turn, args=args)
+        if call.name == "payload_lint":
+            return self._exec_payload_lint(call_id=call.call_id, turn=turn, args=args)
         if call.name == "read_artifact":
             return self._exec_read_artifact(call_id=call.call_id, turn=turn, args=args)
         if call.name == "local_transform":
@@ -1877,7 +2743,13 @@ class FreeAgentContextBuilder:
             "4. 需要构造/检验字符黑名单或编解码时使用 local_transform；"
             "大正文用 read_artifact 精读。\n"
             "5. 将关键结论与排除面写入 update_notes 避免上下文压缩遗忘；"
-            "卡住缺凭据或写审批时如实交付 BLOCKED_NEEDS_INPUT。"
+            "卡住缺凭据或写审批时如实交付 BLOCKED_NEEDS_INPUT。\n"
+            "6. 遇到登录/注册/搜索表单优先用 submit_form（自动解析字段与隐藏项、自动带会话）；"
+            "出现 SQL/条件分支语义（302 vs 200、正文二态、响应耗时二态）时，"
+            "先用 http_request 发 1=1 / 1=2 标定 oracle，再用 blind_extract 二分抽取，"
+            "不要逐字节手工发包。\n"
+            "7. 题面给出长度上限或字符黑名单时，先用 payload_lint 本地判死再发包，"
+            "不要发送明知会被过滤器拦下的载荷。"
         )
 
     def _build_pinned_line(self, turn: int) -> str:
@@ -2007,7 +2879,8 @@ def _parse_provider_response(resp: Any, *, turn: int) -> tuple[str, list[_ToolCa
             if not isinstance(tc, dict):
                 continue
             cid = str(tc.get("id") or f"call_t{turn}_{idx}")
-            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            fn_val = tc.get("function")
+            fn: dict[str, Any] = fn_val if isinstance(fn_val, dict) else tc
             name = str(fn.get("name") or "").strip()
             raw_args = fn.get("arguments")
             if isinstance(raw_args, dict):
@@ -2088,6 +2961,7 @@ def run_free_agent(
     canaries: Sequence[str] = (),
     on_progress: Callable[[str, int, str], None] | None = None,
     check_cancelled: Callable[[], None] | None = None,
+    drain_hints: Callable[[], Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """运行模型全主导单主循环并返回账本回填的最终交付单 JSON。"""
     db = Path(db_path)
@@ -2228,248 +3102,288 @@ def run_free_agent(
 
     extra_nudge = ""
     sticky_ladder = 0
-    for turn in range(1, profile.max_turns + 1):
-        if check_cancelled is not None:
-            check_cancelled()
-        phase = _budget_phase(turn, profile.max_turns, profile.delivery_reserved_turns)
-        must_deliver = phase == "must_deliver"
-        if on_progress is not None:
-            pct = 10 + int((turn / profile.max_turns) * 85)
-            on_progress("free_agent", pct, f"自主诊断第 {turn}/{profile.max_turns} 轮 ({phase})")
+    cur_turn = 0
+    try:
+        for turn in range(1, profile.max_turns + 1):
+            cur_turn = turn
+            if check_cancelled is not None:
+                check_cancelled()
+            phase = _budget_phase(turn, profile.max_turns, profile.delivery_reserved_turns)
+            must_deliver = phase == "must_deliver"
+            if on_progress is not None:
+                pct = 10 + int((turn / profile.max_turns) * 85)
+                on_progress(
+                    "free_agent",
+                    pct,
+                    f"自主诊断第 {turn}/{profile.max_turns} 轮 ({phase})",
+                )
 
-        if phase == "warn_50":
-            extra_nudge = (extra_nudge + " 已使用过半预算，请检查方向并收敛低价值路径。").strip()
-        elif phase == "warn_80":
-            extra_nudge = (extra_nudge + " 预算接近上限，请尽快验证并准备 deliver_report。").strip()
-        elif must_deliver:
-            extra_nudge = "已进入预留交付轮次，请立即单独调用 deliver_report 提交最终结论。"
+            if phase == "warn_50":
+                extra_nudge = (
+                    extra_nudge + " 已使用过半预算，请检查方向并收敛低价值路径。"
+                ).strip()
+            elif phase == "warn_80":
+                extra_nudge = (
+                    extra_nudge + " 预算接近上限，请尽快验证并准备 deliver_report。"
+                ).strip()
+            elif must_deliver:
+                extra_nudge = "已进入预留交付轮次，请立即单独调用 deliver_report 提交最终结论。"
 
-        tools_schema = toolbox.render_tool_schemas(must_deliver=must_deliver)
-        ladder = sticky_ladder
-        keep_recent = 2 if ladder >= 2 else 4
-        text_mode = ladder >= 3
+            if drain_hints is not None:
+                user_hints = [str(h).strip() for h in drain_hints() if str(h).strip()]
+                if user_hints:
+                    assert_no_credentials(" ".join(user_hints), canaries=all_canaries)
+                    hint_msg = "【用户实时追加提示】" + "；".join(user_hints)
+                    extra_nudge = f"{extra_nudge} {hint_msg}".strip()
 
-        assistant_text = ""
-        calls: list[_ToolCallSpec] = []
-        mode_status = "empty"
-        last_err_label = ""
-        exhausted_model = False
+            tools_schema = toolbox.render_tool_schemas(must_deliver=must_deliver)
+            ladder = sticky_ladder
+            keep_recent = 2 if ladder >= 2 else 4
+            text_mode = ladder >= 3
 
-        for attempt in range(4):
-            msgs = ctx_builder.build_messages(
-                turn=turn,
-                keep_recent=keep_recent,
-                text_mode=text_mode,
-                extra_nudge=extra_nudge,
-            )
-            self_text = json.dumps([m for m in msgs], ensure_ascii=False)
-            assert_no_credentials(self_text, canaries=all_canaries)
+            assistant_text = ""
+            calls: list[_ToolCallSpec] = []
+            mode_status = "empty"
+            last_err_label = ""
+            exhausted_model = False
 
-            cur_extra = _default_extra_body(model_name, base_url)
-            if ladder >= 1:
-                cur_extra["reasoning_effort"] = "none"
-            req = ProviderRequest(
-                model=model_name,
-                tier="WORKER",
-                messages=msgs,
-                tools=() if text_mode else tools_schema,
-                temperature=0.2,
-                max_tokens=2400,
-                extra_body=cur_extra,
-            )
-            try:
-                resp = _call_llm(req)
-                _record_llm_usage(resp, ok=True)
-            except LLMOutputTruncated:
-                state.llm_retries += 1
-                ladder = min(4, ladder + 1)
-                sticky_ladder = max(sticky_ladder, ladder)
-                keep_recent = 2 if ladder >= 2 else 4
-                text_mode = ladder >= 3
-                last_err_label = "LLMOutputTruncated"
-                if ladder >= 4:
-                    exhausted_model = True
-                    break
-                continue
-            except (LLMRouterError, LLMTransientError, OSError) as exc:
-                last_err_label = f"{type(exc).__name__}:{str(exc)[:120]}"
-                if cur_extra and attempt == 0:
+            for attempt in range(4):
+                msgs = ctx_builder.build_messages(
+                    turn=turn,
+                    keep_recent=keep_recent,
+                    text_mode=text_mode,
+                    extra_nudge=extra_nudge,
+                )
+                self_text = json.dumps([m for m in msgs], ensure_ascii=False)
+                assert_no_credentials(self_text, canaries=all_canaries)
+
+                cur_extra = _default_extra_body(model_name, base_url)
+                if ladder >= 1:
+                    cur_extra["reasoning_effort"] = "none"
+                req = ProviderRequest(
+                    model=model_name,
+                    tier="WORKER",
+                    messages=msgs,
+                    tools=() if text_mode else tools_schema,
+                    temperature=0.2,
+                    max_tokens=2400,
+                    extra_body=cur_extra,
+                )
+                try:
+                    resp = _call_llm(req)
+                    _record_llm_usage(resp, ok=True)
+                except LLMOutputTruncated:
                     state.llm_retries += 1
-                    try:
-                        no_extra_req = ProviderRequest(
-                            model=model_name,
-                            tier="WORKER",
-                            messages=msgs,
-                            tools=() if text_mode else tools_schema,
-                            temperature=0.2,
-                            max_tokens=2400,
-                        )
-                        resp = _call_llm(no_extra_req)
-                        _record_llm_usage(resp, ok=True)
-                    except LLMOutputTruncated:
-                        state.llm_retries += 1
-                        ladder = min(4, ladder + 1)
-                        continue
-                    except (LLMRouterError, LLMTransientError, OSError):
+                    ladder = min(4, ladder + 1)
+                    sticky_ladder = max(sticky_ladder, ladder)
+                    keep_recent = 2 if ladder >= 2 else 4
+                    text_mode = ladder >= 3
+                    last_err_label = "LLMOutputTruncated"
+                    if ladder >= 4:
                         exhausted_model = True
                         break
-                else:
-                    exhausted_model = True
-                    break
+                    continue
+                except (LLMRouterError, LLMTransientError, OSError) as exc:
+                    last_err_label = f"{type(exc).__name__}:{str(exc)[:120]}"
+                    if cur_extra and attempt == 0:
+                        state.llm_retries += 1
+                        try:
+                            no_extra_req = ProviderRequest(
+                                model=model_name,
+                                tier="WORKER",
+                                messages=msgs,
+                                tools=() if text_mode else tools_schema,
+                                temperature=0.2,
+                                max_tokens=2400,
+                            )
+                            resp = _call_llm(no_extra_req)
+                            _record_llm_usage(resp, ok=True)
+                        except LLMOutputTruncated:
+                            state.llm_retries += 1
+                            ladder = min(4, ladder + 1)
+                            continue
+                        except (LLMRouterError, LLMTransientError, OSError):
+                            exhausted_model = True
+                            break
+                    else:
+                        exhausted_model = True
+                        break
 
-            assistant_text, calls, mode_status = _parse_provider_response(resp, turn=turn)
-            if assistant_text:
-                assert_no_credentials(assistant_text, canaries=all_canaries)
-            if mode_status == "ok":
+                assistant_text, calls, mode_status = _parse_provider_response(resp, turn=turn)
+                if assistant_text:
+                    assert_no_credentials(assistant_text, canaries=all_canaries)
+                if mode_status == "ok":
+                    break
+                if mode_status == "empty":
+                    state.llm_retries += 1
+                    ladder = min(4, ladder + 1)
+                    sticky_ladder = max(sticky_ladder, ladder)
+                    keep_recent = 2 if ladder >= 2 else 4
+                    text_mode = ladder >= 3
+                    last_err_label = "EmptyModelResponse"
+                    if ladder >= 4:
+                        exhausted_model = True
+                        break
+                    continue
+                # text_only：不再当有效推进，注入提示一次重试；仍纯文本则计停滞
+                if attempt == 0:
+                    state.llm_retries += 1
+                    extra_nudge = "本循环只能通过工具调用推进；若需结束请调用 deliver_report。"
+                    continue
                 break
-            if mode_status == "empty":
-                state.llm_retries += 1
-                ladder = min(4, ladder + 1)
-                sticky_ladder = max(sticky_ladder, ladder)
-                keep_recent = 2 if ladder >= 2 else 4
-                text_mode = ladder >= 3
-                last_err_label = "EmptyModelResponse"
-                if ladder >= 4:
-                    exhausted_model = True
-                    break
-                continue
-            # text_only：不再当有效推进，注入提示一次重试；仍纯文本则计停滞
-            if attempt == 0:
-                state.llm_retries += 1
-                extra_nudge = "本循环只能通过工具调用推进；若需结束请调用 deliver_report。"
-                continue
-            break
 
-        if exhausted_model:
-            return _finalize(
-                outcome="BLOCKED_NEEDS_INPUT",
-                outcome_source="harness_forced",
-                summary=(
-                    f"模型在第 {turn} 轮耗尽重试仍无法稳定产出结构化工具调用"
-                    f"（{last_err_label}）。"
-                ),
-                blocker={
-                    "code": "MODEL_OUTPUT_EXHAUSTED",
-                    "detail": last_err_label or "LLM output truncated or unavailable",
-                    "evidence_ids": [],
-                    "needed_input": "请检查模型参数或切换非推理/更高上下文容量模型后重跑。",
-                },
-                turns_used=turn,
-            )
+            if exhausted_model:
+                return _finalize(
+                    outcome="BLOCKED_NEEDS_INPUT",
+                    outcome_source="harness_forced",
+                    summary=(
+                        f"模型在第 {turn} 轮耗尽重试仍无法稳定产出结构化工具调用"
+                        f"（{last_err_label}）。"
+                    ),
+                    blocker={
+                        "code": "MODEL_OUTPUT_EXHAUSTED",
+                        "detail": last_err_label or "LLM output truncated or unavailable",
+                        "evidence_ids": [],
+                        "needed_input": "请检查模型参数或切换非推理/更高上下文容量模型后重跑。",
+                    },
+                    turns_used=turn,
+                )
 
-        if not calls:
-            state.stall_turns += 1
+            if not calls:
+                state.stall_turns += 1
+                state.turns.append(
+                    _TurnRecord(
+                        turn=turn,
+                        assistant_content=assistant_text[:300],
+                        calls=(),
+                        results=(),
+                        stub_summary=f"T{turn}: TEXT_ONLY_NO_TOOL",
+                    )
+                )
+                extra_nudge = "必须通过工具调用推进；连续纯文本输出将触发停滞强制交付。"
+                if state.stall_turns >= _MAX_STALL_TURNS:
+                    return _finalize(
+                        outcome="BLOCKED_NEEDS_INPUT",
+                        outcome_source="harness_forced",
+                        summary="连续多轮无工具调用与新信号，运行框架已强制收尾交付。",
+                        blocker={
+                            "code": "STALLED",
+                            "detail": f"stall_turns={state.stall_turns}",
+                            "evidence_ids": [],
+                            "needed_input": "请补充提示重点或更换模型继续诊断。",
+                        },
+                        turns_used=turn,
+                    )
+                continue
+
+            # 规则校验：并行上限 4；deliver_report 必须独占调用
+            has_deliver = any(c.name == "deliver_report" for c in calls)
+            multi_with_deliver = has_deliver and len(calls) > 1
+            results_pairs: list[tuple[str, str]] = []
+            turn_had_novelty = False
+            stubs: list[str] = []
+
+            for idx, c in enumerate(calls):
+                if idx >= _MAX_PARALLEL_CALLS:
+                    res_env = toolbox._error_envelope(
+                        call_id=c.call_id,
+                        turn=turn,
+                        code="PARALLEL_CAP",
+                        message=f"单轮并行调用上限为 {_MAX_PARALLEL_CALLS}",
+                    )
+                    results_pairs.append((c.call_id, json.dumps(res_env, ensure_ascii=False)))
+                    continue
+                if multi_with_deliver and c.name == "deliver_report":
+                    res_env = toolbox._error_envelope(
+                        call_id=c.call_id,
+                        turn=turn,
+                        code="INVALID_ARGS",
+                        message="deliver_report 必须单独调用，不能与其他工具同轮混调",
+                    )
+                    results_pairs.append((c.call_id, json.dumps(res_env, ensure_ascii=False)))
+                    continue
+
+                res_env, is_novel = toolbox.dispatch(call=c, turn=turn)
+                if is_novel:
+                    turn_had_novelty = True
+                stubs.append(f"{c.name}({'ok' if res_env['ok'] else 'err'})")
+                results_pairs.append((c.call_id, json.dumps(res_env, ensure_ascii=False)))
+
+            if turn_had_novelty:
+                state.stall_turns = 0
+            else:
+                state.stall_turns += 1
+
             state.turns.append(
                 _TurnRecord(
                     turn=turn,
                     assistant_content=assistant_text[:300],
-                    calls=(),
-                    results=(),
-                    stub_summary=f"T{turn}: TEXT_ONLY_NO_TOOL",
+                    calls=tuple(calls),
+                    results=tuple(results_pairs),
+                    stub_summary=f"T{turn}: {', '.join(stubs[:4])}",
                 )
             )
-            extra_nudge = "必须通过工具调用推进；连续纯文本输出将触发停滞强制交付。"
+
+            if state.delivered_report is not None:
+                assert_no_credentials(
+                    json.dumps(state.delivered_report, ensure_ascii=False),
+                    canaries=all_canaries,
+                )
+                with Writer(db) as writer:
+                    writer.run(
+                        lambda conn: conn.execute(
+                            "INSERT INTO events(task_id,ts,kind,ref_id,payload) VALUES (?,?,?,?,?)",
+                            (
+                                task_id,
+                                clock.now_ms(),
+                                "FREE_AGENT_REPORT",
+                                state.run_id,
+                                json.dumps(state.delivered_report, ensure_ascii=False),
+                            ),
+                        ),
+                        name="free_agent_report",
+                    )
+                return state.delivered_report
+
             if state.stall_turns >= _MAX_STALL_TURNS:
                 return _finalize(
                     outcome="BLOCKED_NEEDS_INPUT",
                     outcome_source="harness_forced",
-                    summary="连续多轮无工具调用与新信号，运行框架已强制收尾交付。",
+                    summary=(
+                        f"连续 {state.stall_turns} 轮未产生新信号或有效更新，框架强制收敛交付。"
+                    ),
                     blocker={
                         "code": "STALLED",
-                        "detail": f"stall_turns={state.stall_turns}",
-                        "evidence_ids": [],
-                        "needed_input": "请补充提示重点或更换模型继续诊断。",
+                        "detail": f"连续 {state.stall_turns} 轮无新增指纹、笔记或发现",
+                        "evidence_ids": state.exchange_order[-3:],
+                        "needed_input": "请补充更多路径线索、字典或账号凭据后复测。",
                     },
                     turns_used=turn,
                 )
-            continue
-
-        # 规则校验：并行上限 4；deliver_report 必须独占调用
-        has_deliver = any(c.name == "deliver_report" for c in calls)
-        multi_with_deliver = has_deliver and len(calls) > 1
-        results_pairs: list[tuple[str, str]] = []
-        turn_had_novelty = False
-        stubs: list[str] = []
-
-        for idx, c in enumerate(calls):
-            if idx >= _MAX_PARALLEL_CALLS:
-                res_env = toolbox._error_envelope(
-                    call_id=c.call_id,
-                    turn=turn,
-                    code="PARALLEL_CAP",
-                    message=f"单轮并行调用上限为 {_MAX_PARALLEL_CALLS}",
+            if state.stall_turns == 3:
+                extra_nudge = "连续 3 轮无新增有效信号，请更换路径、使用 batch_probe 或直接交付。"
+            else:
+                extra_nudge = ""
+    except BaseException as exc:
+        if (
+            type(exc).__name__ == "JobCancelledError"
+            and (state.exchanges or state.findings)
+            and state.delivered_report is None
+        ):
+            with contextlib.suppress(Exception):
+                _finalize(
+                    outcome="BLOCKED_NEEDS_INPUT",
+                    outcome_source="user_stopped",
+                    summary="用户主动停止任务，已保留当前采集证据与发现",
+                    blocker={
+                        "code": "USER_STOPPED",
+                        "detail": "用户在运行中停止并保留证据",
+                        "evidence_ids": state.exchange_order[-5:],
+                        "needed_input": "可基于已保留证据继续分析或重启任务",
+                    },
+                    turns_used=max(1, cur_turn),
                 )
-                results_pairs.append((c.call_id, json.dumps(res_env, ensure_ascii=False)))
-                continue
-            if multi_with_deliver and c.name == "deliver_report":
-                res_env = toolbox._error_envelope(
-                    call_id=c.call_id,
-                    turn=turn,
-                    code="INVALID_ARGS",
-                    message="deliver_report 必须单独调用，不能与其他工具同轮混调",
-                )
-                results_pairs.append((c.call_id, json.dumps(res_env, ensure_ascii=False)))
-                continue
-
-            res_env, is_novel = toolbox.dispatch(call=c, turn=turn)
-            if is_novel:
-                turn_had_novelty = True
-            stubs.append(f"{c.name}({'ok' if res_env['ok'] else 'err'})")
-            results_pairs.append((c.call_id, json.dumps(res_env, ensure_ascii=False)))
-
-        if turn_had_novelty:
-            state.stall_turns = 0
-        else:
-            state.stall_turns += 1
-
-        state.turns.append(
-            _TurnRecord(
-                turn=turn,
-                assistant_content=assistant_text[:300],
-                calls=tuple(calls),
-                results=tuple(results_pairs),
-                stub_summary=f"T{turn}: {', '.join(stubs[:4])}",
-            )
-        )
-
-        if state.delivered_report is not None:
-            assert_no_credentials(
-                json.dumps(state.delivered_report, ensure_ascii=False),
-                canaries=all_canaries,
-            )
-            with Writer(db) as writer:
-                writer.run(
-                    lambda conn: conn.execute(
-                        "INSERT INTO events(task_id,ts,kind,ref_id,payload) VALUES (?,?,?,?,?)",
-                        (
-                            task_id,
-                            clock.now_ms(),
-                            "FREE_AGENT_REPORT",
-                            state.run_id,
-                            json.dumps(state.delivered_report, ensure_ascii=False),
-                        ),
-                    ),
-                    name="free_agent_report",
-                )
-            return state.delivered_report
-
-        if state.stall_turns >= _MAX_STALL_TURNS:
-            return _finalize(
-                outcome="BLOCKED_NEEDS_INPUT",
-                outcome_source="harness_forced",
-                summary=f"连续 {state.stall_turns} 轮未产生新信号或有效更新，框架强制收敛交付。",
-                blocker={
-                    "code": "STALLED",
-                    "detail": f"连续 {state.stall_turns} 轮无新增指纹、笔记或发现",
-                    "evidence_ids": state.exchange_order[-3:],
-                    "needed_input": "请补充更多路径线索、字典或账号凭据后复测。",
-                },
-                turns_used=turn,
-            )
-        if state.stall_turns == 3:
-            extra_nudge = "连续 3 轮无新增有效信号，请更换路径、使用 batch_probe 或直接交付。"
-        else:
-            extra_nudge = ""
+        raise
 
     # 用完所有轮次仍未主动交付 -> Harness 兜底收敛
     has_verified = any(
