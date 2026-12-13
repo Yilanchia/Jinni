@@ -2095,7 +2095,12 @@ def run_free_agent(
     def _call_llm(req: ProviderRequest) -> Any:
         if provider_override is not None:
             return provider_override.call(req)
-        assert runtime_config is not None
+        if (
+            runtime_config is None
+            or runtime_config.llm.mode != "openai_compatible"
+            or not runtime_config.llm.worker.api_key
+        ):
+            raise LLMRouterError("LLM 未配置在线模型 Key（请检查 jinni.toml 或环境变量）")
         wcfg = runtime_config.llm.worker
         with OpenAICompatibleProvider(
             base_url=wcfg.base_url,

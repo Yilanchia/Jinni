@@ -39,6 +39,7 @@ from jinni.gateway.server import (
 from jinni.gateway.vault import SessionVault
 from jinni.graph.ekg import EkgStore
 from jinni.kernel.coverage import query_coverage
+from jinni.kernel.free_agent import run_free_agent
 from jinni.kernel.orchestrator import register_artifact
 from jinni.kernel.resolution import UNRESOLVED_INTENT, resolve_finding
 from jinni.kernel.source_worker import run_source_audit_mission
@@ -62,6 +63,7 @@ from jinni.packs.webapi.authorization import require_authorized_scope
 from jinni.packs.webapi.har import ScopeConfig
 from jinni.packs.webapi.js_extract import parse_js_file
 from jinni.packs.webapi.openapi import parse_openapi_text
+from jinni.packs.webapi.policy_profile import get_policy_profile
 from jinni.packs.webapi.principals import PrincipalEntry, PrincipalsConfig
 from jinni.packs.webapi.recon import parse_recon_file
 from jinni.packs.webapi.site_recon import normalize_target_url
@@ -530,6 +532,21 @@ def create_app(
                 "content": content,
             }
         )
+
+    @app.get("/api/tasks/{task_id}/free-report")
+    def get_free_agent_report(task_id: str) -> Response:
+        task_row = read_one(db, "SELECT task_id FROM tasks WHERE task_id=?", (task_id,))
+        if task_row is None:
+            raise HTTPException(404, "Task not found")
+        ev_row = read_one(
+            db,
+            "SELECT payload FROM events WHERE task_id=? AND kind='FREE_AGENT_REPORT' "
+            "ORDER BY event_id DESC LIMIT 1",
+            (task_id,),
+        )
+        if ev_row is None or not ev_row["payload"]:
+            return checked({"task_id": task_id, "report": None})
+        return checked({"task_id": task_id, "report": json.loads(str(ev_row["payload"]))})
 
     @app.get("/api/findings")
     def findings(status: str | None = None, task_id: str | None = None) -> Response:
@@ -1484,10 +1501,18 @@ def create_app(
             if not isinstance(body, dict):
                 raise ValueError("mission payload must be an object")
             mission_type = str(body.get("mission_type") or "source_audit").strip()
-            if mission_type not in ("source_audit", "webapi_src", "greybox_autonomous"):
+            if mission_type not in (
+                "source_audit",
+                "webapi_src",
+                "greybox_autonomous",
+                "free_autonomous",
+            ):
                 raise ValueError(
-                    "mission_type must be source_audit, webapi_src, or greybox_autonomous"
+                    "mission_type must be source_audit, webapi_src, greybox_autonomous, "
+                    "or free_autonomous"
                 )
+            policy_profile_name = str(body.get("policy_profile") or "sandbox_full").strip().lower()
+            get_policy_profile(policy_profile_name)
             task_name = str(body.get("task_name") or "").strip()[:120]
             raw_target = str(body.get("target_host") or "").strip()
             if not task_name:
@@ -1507,7 +1532,7 @@ def create_app(
                     raise ValueError("principals must be a list")
                 raw_prins = list(body["principals"])
                 if (
-                    mission_type in ("webapi_src", "greybox_autonomous")
+                    mission_type in ("webapi_src", "greybox_autonomous", "free_autonomous")
                     and egress_override is None
                     and vault_paths is not None
                     and not vault_prins
@@ -1646,6 +1671,126 @@ def create_app(
                     )
 
             def _run_mission(handle: JobHandle) -> dict[str, Any]:
+                if mission_type == "free_autonomous":
+                    handle.update(
+                        "free_agent", 15, f"启动模型全主导自主托管 ({policy_profile_name})"
+                    )
+                    if egress_override is not None:
+                        free_rep = run_free_agent(
+                            db,
+                            cas_dir=root / "blobs",
+                            task_id=tid,
+                            target_host=target_host,
+                            scope=scope,
+                            principals=principals_cfg,
+                            egress=egress_override,
+                            runtime_config=runtime_config,
+                            provider_override=audit_provider,
+                            policy_profile=policy_profile_name,
+                            scheme=mission_scheme,
+                            focus_hint=focus_hint,
+                            canaries=all_canaries(),
+                            on_progress=handle.update,
+                            check_cancelled=handle.check_cancelled,
+                        )
+                    elif runtime_config is not None and bool(runtime_config.gateway_url):
+                        from jinni.kernel.runtime import build_runtime
+
+                        with build_runtime(runtime_config) as rt:
+                            rt.bind_task(tid)
+                            free_rep = run_free_agent(
+                                db,
+                                cas_dir=root / "blobs",
+                                task_id=tid,
+                                target_host=target_host,
+                                scope=scope,
+                                principals=principals_cfg,
+                                egress=rt.egress,
+                                runtime_config=runtime_config,
+                                provider_override=audit_provider,
+                                policy_profile=policy_profile_name,
+                                scheme=mission_scheme,
+                                focus_hint=focus_hint,
+                                canaries=all_canaries(),
+                                on_progress=handle.update,
+                                check_cancelled=handle.check_cancelled,
+                            )
+                    else:
+                        direct_gw = _build_builtin_direct_egress(
+                            tid,
+                            scheme=mission_scheme,
+                            allow_sandbox_writes=(policy_profile_name == "sandbox_full"),
+                        )
+                        free_rep = run_free_agent(
+                            db,
+                            cas_dir=root / "blobs",
+                            task_id=tid,
+                            target_host=target_host,
+                            scope=scope,
+                            principals=principals_cfg,
+                            egress=direct_gw,
+                            runtime_config=runtime_config,
+                            provider_override=audit_provider,
+                            policy_profile=policy_profile_name,
+                            scheme=mission_scheme,
+                            focus_hint=focus_hint,
+                            canaries=all_canaries(),
+                            on_progress=handle.update,
+                            check_cancelled=handle.check_cancelled,
+                        )
+
+                    handle.check_cancelled()
+                    next_state = (
+                        "PAUSED"
+                        if free_rep.get("outcome") == "BLOCKED_NEEDS_INPUT"
+                        else "COMPLETED"
+                    )
+                    ts_end = SystemClock().now_ms()
+                    b_stats = free_rep.get("budget") or {}
+                    cov_stats = free_rep.get("coverage") or {}
+                    summary = {
+                        "task_id": tid,
+                        "mission_type": mission_type,
+                        "policy_profile": policy_profile_name,
+                        "outcome": free_rep.get("outcome"),
+                        "outcome_source": free_rep.get("outcome_source"),
+                        "headline": free_rep.get("headline"),
+                        "blocker": free_rep.get("blocker"),
+                        "coverage": cov_stats,
+                        "budget": b_stats,
+                        "endpoints_indexed": max(
+                            endpoint_count_for(tid), int(cov_stats.get("unique_endpoints", 0))
+                        ),
+                        "findings_created": len(free_rep.get("findings") or []),
+                        "confirmed_count": len(free_rep.get("findings") or []),
+                        "audit_mode": f"free_autonomous_{policy_profile_name}",
+                        "fallback_reason": (
+                            str((free_rep.get("blocker") or {}).get("code") or "")
+                            if free_rep.get("outcome_source") == "harness_forced"
+                            else ""
+                        ),
+                        "agent_turns": int(b_stats.get("turns_used", 0)),
+                        "probes_sent": int(b_stats.get("requests_used", 0)),
+                        "next_state": next_state,
+                    }
+                    summary_json = json.dumps(summary, ensure_ascii=False, sort_keys=True)
+                    with actions, Writer(db) as writer:
+
+                        def _fin_free(conn: Any) -> None:
+                            conn.execute(
+                                "UPDATE tasks SET state=?, updated_at=? WHERE task_id=?",
+                                (next_state, ts_end, tid),
+                            )
+                            conn.execute(
+                                "INSERT INTO events(task_id,ts,kind,ref_id,payload)"
+                                " VALUES (?,?,?,?,?)",
+                                (tid, ts_end, "MISSION_TRIAGE_SUMMARY", tid, summary_json),
+                            )
+
+                        writer.run(_fin_free, name="mission_finalize_free")
+                    handle.update("done", 95, "自主托管诊断与交付已完成")
+                    return summary
+
                 handle.update("verify_setup", 20, "校验任务账本、Scope 与授权边界")
                 l0 = index_l0.build(db, tid)
                 handle.update("triage", 30, f"构建 L0 索引完成（{len(l0.routes)} 个端点）")
@@ -2006,8 +2151,13 @@ def create_app(
             return ""
         return ""
 
-    def _build_builtin_direct_egress(task_id: str, *, scheme: str) -> GatewayEngine | None:
-        """未部署独立进程外网关时，构建同 Scope/限速/Vault/写阻断的内置只读直连网关。"""
+    def _build_builtin_direct_egress(
+        task_id: str,
+        *,
+        scheme: str,
+        allow_sandbox_writes: bool = False,
+    ) -> GatewayEngine | None:
+        """未部署独立进程外网关时，构建同 Scope/限速/Vault 守卫的内置直连网关。"""
         task_row = read_one(db, "SELECT scope_json FROM tasks WHERE task_id=?", (task_id,))
         if task_row is None or not task_row["scope_json"]:
             return None
@@ -2046,7 +2196,7 @@ def create_app(
             ),
             cas=cas,
             intent_verifier=LedgerIntentVerifier(db),
-            approval_verifier=LedgerApprovalVerifier(db),
+            approval_verifier=None if allow_sandbox_writes else LedgerApprovalVerifier(db),
             vault=vault_obj,
         )
 

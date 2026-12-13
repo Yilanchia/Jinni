@@ -53,7 +53,8 @@ _CHAT_SYSTEM_PROMPT = (
     '"finding_id": "<finding_id>", "format": "md"|"json"}\n'
     '   - "create_task": params={"name": "<name>", "allowed_hosts": ["host1"]}\n'
     '   - "launch_mission": '
-    'params={"mission_type": "source_audit"|"webapi_src"|"greybox_autonomous", '
+    'params={"mission_type": "free_autonomous"|"source_audit"|"webapi_src"|"greybox_autonomous", '
+    '"policy_profile": "sandbox_full"|"production_strict", '
     '"task_name": "<name>", "target_host": "<host_or_url>", "scheme": "https"|"http", '
     '"source_dir": "<optional path>", "focus_hint": "<用户重点关注模块或场景，可选>", '
     '"principals": [] (无登录/匿名靶标传空列表，多账号越权测传 ["user_a", "user_b"]), '
@@ -325,8 +326,16 @@ def sanitize_actions(
             mtype = str(raw_params.get("mission_type") or "").strip()
             tname = str(raw_params.get("task_name") or "").strip()[:120]
             raw_target = str(raw_params.get("target_host") or "").strip()
-            if mtype not in ("source_audit", "webapi_src", "greybox_autonomous") or not tname:
+            if mtype not in (
+                "source_audit",
+                "webapi_src",
+                "greybox_autonomous",
+                "free_autonomous",
+            ) or not tname:
                 continue
+            p_prof = str(raw_params.get("policy_profile") or "sandbox_full").strip().lower()
+            if p_prof not in ("sandbox_full", "production_strict"):
+                p_prof = "sandbox_full"
             try:
                 norm_scheme, thost, _ = normalize_target_url(raw_target)
             except ValueError:
@@ -366,6 +375,7 @@ def sanitize_actions(
             params.update(
                 {
                     "mission_type": mtype,
+                    "policy_profile": p_prof,
                     "task_name": tname,
                     "target_host": thost,
                     "scheme": scheme,

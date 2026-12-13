@@ -879,6 +879,170 @@ def _cmd_range_run(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_run(args: argparse.Namespace) -> int:
+    import datetime as dt
+    from dataclasses import replace
+
+    from jinni.common.config import RuntimeConfig, load_config
+    from jinni.kernel.free_agent import run_free_agent
+    from jinni.packs.webapi.policy_profile import get_policy_profile
+    from jinni.packs.webapi.site_recon import normalize_target_url
+
+    prof = get_policy_profile(args.profile)
+    norm_scheme, target_host, _ = normalize_target_url(args.target)
+    cfg_path = Path(args.config)
+    cfg = load_config(cfg_path) if cfg_path.is_file() else RuntimeConfig()
+    if args.data_dir is not None:
+        cfg = replace(cfg, data_dir=Path(args.data_dir))
+
+    data_dir = cfg.data_dir.resolve()
+    db_path, blob_dir = _paths(data_dir)
+    init_db(db_path)
+    cas = Cas(blob_dir)
+    clock = SystemClock()
+    idgen = UlidIdGen(clock)
+    tid = idgen.new_id("tsk")
+    bid = idgen.new_id("bud")
+    now = clock.now_ms()
+
+    hostname = (
+        target_host.rsplit(":", 1)[0]
+        if ":" in target_host and not target_host.endswith("]")
+        else target_host
+    ).strip("[]")
+    allowed_ports: tuple[int, ...] = ()
+    if ":" in target_host and not target_host.endswith("]"):
+        allowed_ports = (int(target_host.rsplit(":", 1)[1]),)
+    scope = ScopeConfig(allowed_hosts=(hostname,), allowed_ports=allowed_ports)
+
+    vault_dir = data_dir.parent / "vault"
+    v_file, k_file = vault_dir / "sessions.json", vault_dir / "key"
+    vault_obj: SessionVault | None = None
+    vault_prins: list[str] = []
+    if v_file.is_file() and k_file.is_file():
+        with contextlib.suppress(JinniError, OSError):
+            vault_obj = SessionVault(v_file, k_file)
+            vault_prins = list(vault_obj.list_principals())
+    from jinni.packs.webapi.principals import PrincipalEntry
+
+    principals_cfg = PrincipalsConfig(
+        principals=tuple(
+            PrincipalEntry(principal=p, role="member", credential_ref=f"vault:{p}")
+            for p in vault_prins
+        )
+    )
+    limits = BudgetLimits(
+        max_steps=400,
+        max_prompt_tokens=200_000,
+        max_completion_tokens=40_000,
+        max_http_requests=max(50, prof.max_requests),
+    )
+
+    with Writer(db_path) as writer:
+
+        def _create(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO tasks"
+                "(task_id,name,state,scope_json,config_json,created_at,updated_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (
+                    tid,
+                    f"run:{target_host}",
+                    "RUNNING",
+                    scope.model_dump_json(),
+                    json.dumps(
+                        {
+                            "principals": principals_cfg.model_dump(mode="json"),
+                            "focus_hint": str(args.focus or "")[:400],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                    now,
+                ),
+            )
+            budget.create(
+                conn,
+                budget_id=bid,
+                task_id=tid,
+                level=BudgetLevel.TASK,
+                owner_id=tid,
+                limits=limits,
+            )
+
+        writer.run(_create, name="cli_run_create_task")
+
+    today = dt.datetime.now(dt.UTC).date()
+    auth_dir = data_dir / "auth"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    hosts_toml = ", ".join(json.dumps(h) for h in scope.allowed_hosts)
+    (auth_dir / f"{tid}.toml").write_text(
+        f'program_name = "cli-run"\nauthorized_by = "local-operator"\nauthorized = true\n'
+        f'valid_from = "{today.isoformat()}"\n'
+        f'valid_until = "{(today + dt.timedelta(days=7)).isoformat()}"\n'
+        f"max_rps = {prof.rps}\nallowed_hosts = [{hosts_toml}]\n",
+        encoding="utf-8",
+    )
+
+    ports = (
+        tuple(scope.allowed_ports)
+        if scope.allowed_ports
+        else ((443,) if norm_scheme == "https" else (80,))
+    )
+    gw_scope = GatewayScope(
+        allowed_hosts=scope.allowed_hosts,
+        excluded_hosts=scope.excluded_hosts,
+        allowed_ports=ports,
+        require_https=(norm_scheme == "https"),
+    )
+    direct_gw = GatewayEngine(
+        GatewayConfig(
+            scope=gw_scope,
+            rate_limit=RateLimitConfig(default_rps=prof.rps),
+            allow_private_ips_for_testing=False,
+        ),
+        cas=cas,
+        intent_verifier=LedgerIntentVerifier(db_path),
+        approval_verifier=None if prof.name == "sandbox_full" else LedgerApprovalVerifier(db_path),
+        vault=vault_obj,
+    )
+    report = run_free_agent(
+        db_path,
+        cas_dir=blob_dir,
+        task_id=tid,
+        target_host=target_host,
+        scope=scope,
+        principals=principals_cfg,
+        egress=direct_gw,
+        runtime_config=cfg,
+        policy_profile=prof.name,
+        scheme=norm_scheme,
+        focus_hint=str(args.focus or ""),
+    )
+    final_state = "PAUSED" if report.get("outcome") == "BLOCKED_NEEDS_INPUT" else "COMPLETED"
+    with Writer(db_path) as writer:
+        writer.run(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET state=?, updated_at=? WHERE task_id=?",
+                (final_state, clock.now_ms(), tid),
+            ),
+            name="cli_run_finalize",
+        )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        hl = report.get("headline") or {}
+        print(
+            f"[{report.get('outcome')}] task={tid} profile={prof.name} "
+            f"findings={hl.get('verified_count', 0)} blocked={hl.get('blocked', False)}"
+        )
+        if hl.get("blocker_text"):
+            print(f"阻塞: {hl['blocker_text']}")
+        print(f"下一步: {hl.get('next_step', '')}")
+        print(f"摘要: {report.get('summary', '')}")
+    return EXIT_OK
+
+
 def _cmd_patrol(args: argparse.Namespace) -> int:
     from dataclasses import replace
 
@@ -937,6 +1101,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_rr.add_argument("--config", default="jinni.toml")
     p_rr.add_argument("--llm-mode", choices=("fake", "live"), default="fake")
     p_rr.set_defaults(func=_cmd_range_run)
+
+    p_run = sub.add_parser("run", help="run model-led Free-Agent loop against a target URL")
+    p_run.add_argument("target", help="target URL or host")
+    p_run.add_argument(
+        "--profile",
+        choices=("sandbox_full", "production_strict"),
+        default="sandbox_full",
+        help="policy profile (sandbox_full or production_strict)",
+    )
+    p_run.add_argument("--focus", default="", help="optional focus hint")
+    p_run.add_argument("--config", default="jinni.toml")
+    p_run.add_argument("--data-dir", default=None)
+    p_run.add_argument("--json", action="store_true", help="output JSON delivery report")
+    p_run.set_defaults(func=_cmd_run)
 
     p_init = sub.add_parser("init")
     p_init.add_argument("--data-dir", default=os.environ.get("JINNI_DATA_DIR"))
