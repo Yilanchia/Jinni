@@ -393,11 +393,11 @@ def test_cli_browser_opens_after_ready(tmp_path, monkeypatch):
 
 def test_windows_launchers_set_copy_and_use_demo():
     root = Path(__file__).resolve().parents[3]
-    ps = (root / "start-jinni.ps1").read_text()
-    bat = (root / "start-jinni.bat").read_text()
-    assert '$env:UV_LINK_MODE = "copy"' in ps
-    assert "Get-Command uv" in ps and "uv run jinni ui" in ps and "--demo" in ps
-    assert "UV_LINK_MODE=copy" in bat and "start-jinni.ps1" in bat
+    bat = (root / "start-jinni.bat").read_text(encoding="utf-8")
+    assert "UV_LINK_MODE=copy" in bat
+    assert "where uv" in bat and "uv run jinni start" in bat
+    assert not (root / "start-jinni.cmd").exists()
+    assert not (root / "start-jinni.ps1").exists()
 
 
 def test_range_run_endpoint_populates_findings_and_slices(tmp_path):
